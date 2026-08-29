@@ -15,6 +15,9 @@ RemoteSense AI is a conversational satellite-image assistant that allows users t
 - **Persistent Storage (Phase 1A)**: Supabase Database + Storage for sessions, images, and conversations
 - **Deterministic Scientific Analysis (Phase 2 Foundation)**: NDVI, NDWI, MNDWI with full provenance tracking
 - **Spectral Band Intelligence**: Structured metadata for band identification and analysis capability checking
+- **Graph Memory (Phase 3)**: Analytical knowledge graph for session context and historical retrieval
+- **MCP Tool Registry (Phase 3)**: Model Context Protocol server with 5 authorized tools
+- **Secure Tool Authorization**: Session/user isolation, input validation, no arbitrary access
 
 ## Architecture
 
@@ -408,6 +411,223 @@ RemoteSense AI maintains scientific honesty by:
 - **VLM never computes** - Only explains actual computed results
 - **Failed analyses visible** - FAILED status with error, never presented as success
 
+## Phase 3: Graph Memory & MCP Integration (Complete)
+
+Phase 3 implements the Graph Memory system and Model Context Protocol (MCP) server for secure, authorized tool access.
+
+### 1. Graph Memory Architecture
+
+**Location**: `core/graph_memory.py`, `services/graph_memory_service.py`
+
+**Purpose**: Maintains an analytical knowledge graph for each session, enabling:
+- Historical context retrieval across conversations
+- Relationship tracking between sessions, images, analyses, results, artifacts
+- Structured querying for VLM context enrichment
+
+**Graph Model**:
+- **Nodes** (`GraphNode`): Session, Image, Analysis, Result, Artifact, Observation, Geographic Reference, Band, Sensor, Conversation Message
+- **Edges** (`GraphEdge`): CONTAINS, HAS, GENERATED, PROCESSED_BY, GENERATED_BY, EXPLAINED_BY, REFERENCES, BELONGS_TO
+- **Session Isolation**: All nodes/edges tagged with `session_id`; cross-session access blocked at service level
+
+**Core Operations**:
+```python
+# Query operations (read-only)
+query_graph_memory(session_id, user_id, query_type, ...)
+# query_types: get_session_graph, find_analyses_for_image, get_analysis_history,
+#              get_result_for_analysis, get_artifacts_for_result,
+#              find_analyses_by_type, get_session_stats
+
+# Write operations (orchestrator/system use only)
+create_node(session_id, node_type, entity_id, entity_type, properties)
+create_edge(source_node_id, target_node_id, edge_type, properties, session_id)
+
+# High-level graph building
+build_graph_from_session(session_id)  # Rebuilds full graph from DB
+```
+
+**Database Schema** (`graph_nodes`, `graph_edges` tables):
+- UUID primary keys
+- Foreign key relationships to primary tables via `entity_id` + `entity_type`
+- Session isolation via `session_id` column + RLS policies
+- JSONB properties for extensible metadata
+
+### 2. MCP Tool Registry
+
+**Location**: `services/mcp_server.py`, `services/mcp_tools.py`
+
+**Purpose**: Exposes authorized tools to the VLM via Model Context Protocol with strict input validation and authorization.
+
+**Registered Tools**:
+
+| Tool | Category | Auth | Session | Purpose |
+|------|----------|------|---------|---------|
+| `memory_query` | graph_memory | ✅ | ✅ | Query Graph Memory for historical context |
+| `memory_write` | graph_memory | ✅ | ✅ | Create/update nodes/edges (system/orchestrator use) |
+| `analysis_retrieve` | analysis_retrieval | ✅ | ✅ | Retrieve persisted scientific analysis results |
+| `session_management` | session_management | ✅ | ❌ | Create/list/get/reset/delete sessions |
+| `image_inspection` | image_inspection | ✅ | ✅ | Inspect image metadata, spectral capabilities |
+
+**MCP Server Features**:
+- **Input Validation**: JSON Schema validation on all tool inputs
+- **Authorization**: `requires_auth` + `requires_session` flags enforced per tool
+- **Context**: Execution context includes `session_id`, `user_id` for authorization
+- **Error Handling**: Structured `MCPToolResult` with success/error/data/metadata
+
+**Tool Details**:
+
+1. **`memory_query`** - Safe Graph Memory retrieval
+   ```json
+   {
+     "query_type": "get_session_graph | find_analyses_for_image | get_analysis_history | 
+                    get_result_for_analysis | get_artifacts_for_result | 
+                    find_analyses_by_type | get_session_stats",
+     "session_id": "optional (from context)",
+     "image_id": "optional",
+     "analysis_id": "optional",
+     "result_id": "optional",
+     "analysis_type": "optional (ndvi, ndwi, mndwi, evi, savi, vari, ndbi, ndsi, land_cover, water_detection)"
+   }
+   ```
+
+2. **`memory_write`** - Graph construction (orchestrator use)
+   ```json
+   {
+     "operation": "create_node | create_edge | update_node | delete_node | delete_edge",
+     "session_id": "optional",
+     "node_type": "session | image | analysis | result | artifact | observation | ...",
+     "entity_id": "primary table ID",
+     "entity_type": "analysis_sessions | uploaded_images | analysis_results | ...",
+     "source_node_id": "for edges",
+     "target_node_id": "for edges",
+     "edge_type": "contains | has | generated | processed_by | generated_by | explained_by | references | belongs_to"
+   }
+   ```
+
+3. **`analysis_retrieve`** - Persisted scientific results
+   ```json
+   {
+     "query_type": "get_latest_analysis | get_analysis_by_id | get_analyses_for_session | 
+                    get_analyses_for_image | get_analyses_by_type | get_failed_analyses",
+     "session_id": "optional",
+     "image_id": "optional",
+     "analysis_id": "optional",
+     "analysis_type": "optional",
+     "status": "optional (pending, running, completed, failed, cancelled)"
+   }
+   ```
+
+4. **`session_management`** - Session lifecycle
+   ```json
+   {
+     "operation": "create_session | list_sessions | get_session | reset_session | delete_session",
+     "session_id": "for operations on specific session",
+     "session_name": "optional (for create)"
+   }
+   ```
+
+5. **`image_inspection`** - Image metadata and capabilities
+   ```json
+   {
+     "query_type": "get_metadata | get_spectral_profile | check_ndvi_capability | 
+                    check_ndwi_capability | list_available_analyses",
+     "session_id": "optional",
+     "image_id": "optional (defaults to session's current image)"
+   }
+   ```
+
+### 3. Orchestrator MCP Integration
+
+**Location**: `core/orchestrator.py`
+
+**New Methods**:
+- `query_graph_memory()` - Queries historical context
+- `retrieve_analysis()` - Retrieves persisted scientific results
+- `inspect_image()` - Inspects current image capabilities
+- `manage_session()` - Session operations
+- `should_query_memory()` - Determines if historical retrieval needed
+- `route_request()` - Main entry point routing to analysis/memory/VLM
+
+**Routing Logic**:
+```python
+routing = orchestrator.route_request(
+    query="What was the NDVI from my previous analysis?",
+    metadata=current_metadata,
+    session_id=session_id,
+    user_id=user_id
+)
+# Returns: {intent, needs_analysis, needs_memory, memory_data, analysis_result, tool_message}
+```
+
+**Decision Flow**:
+1. **Historical Query** → `needs_memory=True` → Query Graph Memory → Include in VLM context
+2. **Scientific Analysis** → `needs_analysis=True` → Check existing results → Execute tool if needed
+3. **General Question** → `needs_analysis=False, needs_memory=False` → Direct VLM
+
+**Scientific Grounding**:
+- VLM **never** computes scientific values
+- VLM **only** explains structured `AnalysisResult` objects
+- Historical queries return actual persisted data, not VLM reconstruction
+- Failed analyses remain retrievable with error details
+
+### 4. Security Boundaries
+
+**Authorization Model**:
+- All MCP tools require `user_id` (via `requires_auth`)
+- Session-scoped tools require matching `session_id`
+- Cross-session access blocked at service level
+- Cross-user access blocked by RLS + context validation
+
+**Input Validation**:
+- JSON Schema validation on all tool inputs
+- Required field checking
+- Type validation (string, integer, enum)
+- Enum value validation
+
+**Prohibited Operations**:
+- ❌ Arbitrary SQL execution
+- ❌ Arbitrary filesystem/Storage path access
+- ❌ Shell command execution
+- ❌ Supabase service-role operations
+- ❌ Another user's data access
+- ❌ Credential exposure to VLM
+
+**Data Flow**:
+```
+User Question
+    ↓
+Orchestrator.route_request() (classifies intent)
+    ↓
+If needs_memory: MCP memory_query (session-scoped, authorized)
+If needs_analysis: SessionService.execute_and_persist_analysis() (deterministic tool)
+If VLM: Direct VLM call with structured context
+    ↓
+VLM receives ONLY verified structured data
+    ↓
+Response persisted to conversation_messages
+```
+
+### 5. Session Isolation
+
+- Each session has isolated Graph Memory (`session_id` on all nodes/edges)
+- MCP tools validate session ownership before operations
+- `session_management` tool allows listing/creating sessions but not cross-session data access
+- New session = fresh context (Graph Memory, conversation history, image)
+
+**Verification Tests**:
+- Cross-session Graph Memory access blocked
+- Cross-user data access blocked
+- Invalid session ID handled gracefully
+- SQL injection attempts in session_id handled
+
+### 6. Graph Memory UI Integration
+
+**Minimal UI Changes** (`app.py`):
+- Session selector in sidebar for switching sessions
+- Past analyses panel shows historical results with statistics/band mapping
+- Chat history loads from database on session load
+- No raw MCP protocol exposed to user
+- States shown: "Retrieving previous context", "Running analysis", "Retrieving stored result", "Error"
+
 ## Development Phases
 
 - **Phase 1** (Complete): Conversational VLM foundation with metadata extraction
@@ -418,8 +638,12 @@ RemoteSense AI maintains scientific honesty by:
   - VLM/computation separation
   - Tool abstraction
   - Existing NDVI/NDWI tools refactored to new architecture
-- **Phase 2A** (Planned): Additional tools (EVI, SAVI, NDBI, Land Cover, Water Detection)
-- **Phase 3** (Planned): Visual overlay & dynamic render system
+- **Phase 3** (Complete): Graph Memory & MCP Integration
+  - Analytical knowledge graph with session isolation
+  - MCP server with 5 authorized tools
+  - Orchestrator routing (memory/analysis/VLM)
+  - Security authorization and input validation
+  - Session isolation and historical context retrieval
 - **Phase 4** (Planned): Temporal analysis & change detection
 - **Phase 5** (Planned): Production polish & agent refinement
 

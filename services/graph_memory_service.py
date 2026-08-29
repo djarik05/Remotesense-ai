@@ -224,10 +224,16 @@ class GraphMemoryService:
         if existing:
             return self.update_edge(existing.id, properties=properties)
         
+        # Convert edge_type string to GraphEdgeType enum
+        try:
+            edge_type_enum = GraphEdgeType(edge_type)
+        except ValueError:
+            edge_type_enum = GraphEdgeType.REFERENCES
+        
         edge = GraphEdge(
             source_node_id=source_node_id,
             target_node_id=target_node_id,
-            edge_type=edge_type,
+            edge_type=edge_type_enum,
             properties=properties or {}
         )
         
@@ -243,7 +249,7 @@ class GraphMemoryService:
             raise RuntimeError("Failed to create graph edge")
         
         created_edge = GraphEdge.from_dict(result.data[0])
-        logger.info(f"Created graph edge: {created_edge.id} ({edge_type.value})")
+        logger.info(f"Created graph edge: {created_edge.id} ({created_edge.edge_type.value})")
         return created_edge
     
     def get_edge(self, source_node_id: str, target_node_id: str, edge_type: str) -> Optional[GraphEdge]:
@@ -480,8 +486,7 @@ class GraphMemoryService:
         graph.add_edge(GraphEdge(
             source_node_id=session_node.id,
             target_node_id=image_node.id,
-            edge_type=GraphEdgeType.CONTAINS,
-            session_id=session_id
+            edge_type=GraphEdgeType.CONTAINS
         ))
         
         # Create analysis and result nodes
@@ -504,13 +509,12 @@ class GraphMemoryService:
             self.create_node_from_graph(session_id, analysis_node)
             graph.add_node(analysis_node)
             
-            # Edge: Image processed by Analysis
+# Edge: Image processed by Analysis
             self.create_edge(image_node.id, analysis_node.id, GraphEdgeType.PROCESSED_BY, session_id=session_id)
             graph.add_edge(GraphEdge(
                 source_node_id=image_node.id,
                 target_node_id=analysis_node.id,
-                edge_type=GraphEdgeType.PROCESSED_BY,
-                session_id=session_id
+                edge_type=GraphEdgeType.PROCESSED_BY
             ))
             
             # Result node
@@ -534,8 +538,7 @@ class GraphMemoryService:
                 graph.add_edge(GraphEdge(
                     source_node_id=analysis_node.id,
                     target_node_id=result_node.id,
-                    edge_type=GraphEdgeType.GENERATED,
-                    session_id=session_id
+                    edge_type=GraphEdgeType.GENERATED
                 ))
                 
                 # Artifacts
@@ -545,17 +548,17 @@ class GraphMemoryService:
                         node_type=GraphEdgeType.ARTIFACT,
                         entity_id=artifact.get("id", str(uuid.uuid4())),
                         entity_type=EntityType.ARTIFACT,
-properties={
-                "artifact_type": artifact.get("artifact_type"),
-                "format": artifact.get("format"),
-                "description": artifact.get("description"),
-                "storage_path": artifact.get("storage_path"),
-                "size_bytes": artifact.get("size_bytes"),
-                "width": artifact.get("width"),
-                "height": artifact.get("height"),
-            },
-            session_id=session_id
-        )
+                        properties={
+                            "artifact_type": artifact.get("artifact_type"),
+                            "format": artifact.get("format"),
+                            "description": artifact.get("description"),
+                            "storage_path": artifact.get("storage_path"),
+                            "size_bytes": artifact.get("size_bytes"),
+                            "width": artifact.get("width"),
+                            "height": artifact.get("height"),
+                        },
+                        session_id=session_id
+                    )
                     self.create_node_from_graph(session_id, artifact_node)
                     graph.add_node(artifact_node)
                     
@@ -564,8 +567,7 @@ properties={
                     graph.add_edge(GraphEdge(
                         source_node_id=result_node.id,
                         target_node_id=artifact_node.id,
-                        edge_type=GraphEdgeType.GENERATED,
-                        session_id=session_id
+                        edge_type=GraphEdgeType.GENERATED
                     ))
         
         return graph
