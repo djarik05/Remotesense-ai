@@ -1,23 +1,66 @@
 """Abstract base class for all analysis tools."""
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, List, ClassVar
 import numpy as np
 from core.spectral_bands import DatasetSpectralProfile, SpectralRole, create_analysis_band_mapping
-from core.analysis_result import BandMapping, AnalysisParameters, AnalysisStatistics
+from core.analysis_result import BandMapping, AnalysisParameters, AnalysisStatistics, AnalysisType
+
+
+class AnalysisCapability:
+    """Describes a scientific analysis capability with its requirements and behavior."""
+    
+    def __init__(
+        self,
+        analysis_type: AnalysisType,
+        index_name: str,
+        formula: str,
+        required_roles: List[SpectralRole],
+        description: str,
+        limitations: List[str],
+        output_range: Tuple[float, float],
+        default_visualization_colormap: int = None,
+        classification_thresholds: Dict[str, Tuple[float, float]] = None,
+    ):
+        self.analysis_type = analysis_type
+        self.index_name = index_name
+        self.formula = formula
+        self.required_roles = required_roles
+        self.description = description
+        self.limitations = limitations
+        self.output_range = output_range
+        self.default_visualization_colormap = default_visualization_colormap
+        self.classification_thresholds = classification_thresholds or {}
+    
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "analysis_type": self.analysis_type.value,
+            "index_name": self.index_name,
+            "formula": self.formula,
+            "required_roles": [r.value for r in self.required_roles],
+            "description": self.description,
+            "limitations": self.limitations,
+            "output_range": self.output_range,
+            "classification_thresholds": self.classification_thresholds,
+        }
 
 
 class BaseAnalysisTool(ABC):
     """Abstract base class for scientific analysis tools with provenance tracking."""
     
-    def __init__(self, name: str, analysis_type: str, required_roles: list = None):
-        self.name = name
-        self.analysis_type = analysis_type  # e.g., "ndvi", "ndwi"
-        self.required_roles = required_roles or []  # List of SpectralRole values
+    # Class-level capability definition - must be overridden by subclasses
+    CAPABILITY: ClassVar[AnalysisCapability] = None
+    
+    def __init__(self):
+        if self.CAPABILITY is None:
+            raise NotImplementedError("Subclass must define CAPABILITY class attribute")
+        self.name = self.CAPABILITY.analysis_type.value
+        self.analysis_type = self.CAPABILITY.analysis_type
+        self.required_roles = [r.value for r in self.CAPABILITY.required_roles]
         self.version = "1.0.0"
     
     @abstractmethod
     def compute(self, image_data: np.ndarray, band_mapping: Dict[str, int], 
-                parameters: AnalysisParameters = None) -> Tuple[np.ndarray, AnalysisStatistics]:
+                parameters: AnalysisParameters = None, spectral_profile: DatasetSpectralProfile = None) -> Tuple[np.ndarray, AnalysisStatistics]:
         """
         Execute the core computation.
         
@@ -25,6 +68,7 @@ class BaseAnalysisTool(ABC):
             image_data: Full image array (H, W, C)
             band_mapping: Dict mapping role -> band_index (0-based)
             parameters: Analysis parameters
+            spectral_profile: Full spectral profile for additional context
             
         Returns:
             Tuple of (result_array, statistics)
@@ -41,10 +85,31 @@ class BaseAnalysisTool(ABC):
         """Return the key for the visualization in the result dict (e.g., 'ndvi_visualization')."""
         pass
     
-    @abstractmethod
+    def get_visualization_colormap(self) -> int:
+        """Get the default colormap for visualization."""
+        if self.CAPABILITY.default_visualization_colormap:
+            return self.CAPABILITY.default_visualization_colormap
+        try:
+            import cv2
+            return cv2.COLORMAP_RdYlGn
+        except AttributeError:
+            return cv2.COLORMAP_JET
+    
     def create_visualization(self, result_array: np.ndarray) -> np.ndarray:
         """Create RGB visualization from result array. Returns uint8 RGB array."""
-        pass
+        import cv2
+        from visualization import normalize_for_display
+        
+        vmin, vmax = self.CAPABILITY.output_range
+        normalized = np.clip((result_array - vmin) / (vmax - vmin + 1e-8), 0, 1)
+        normalized = (normalized * 255).astype(np.uint8)
+        
+        colormap = self.get_visualization_colormap()
+        try:
+            colored = cv2.applyColorMap(normalized, colormap)
+        except AttributeError:
+            colored = cv2.applyColorMap(normalized, cv2.COLORMAP_JET)
+        return cv2.cvtColor(colored, cv2.COLOR_BGR2RGB)
     
     def get_required_roles(self) -> list:
         """Get list of required spectral roles."""
@@ -72,6 +137,10 @@ class BaseAnalysisTool(ABC):
             "missing_bands": result["missing_bands"],
             "band_mapping_info": result["mapping"],
         }
+    
+    def get_capability_info(self) -> Dict[str, Any]:
+        """Get full capability information for this tool."""
+        return self.CAPABILITY.to_dict()
     
     def execute(self, image_data: np.ndarray, metadata: Dict[str, Any],
                 spectral_profile: DatasetSpectralProfile,
@@ -116,14 +185,94 @@ class BaseAnalysisTool(ABC):
             "metadata": {
                 "tool": self.name,
                 "version": self.version,
-                "analysis_type": self.analysis_type,
+                "analysis_type": self.analysis_type.value,
+                "capability": self.get_capability_info(),
             }
         }
         
         return result_dict, computed_band_mapping
 
 
-# Backward compatibility aliases
+# ============================================================================
+# Tool Registry for Extensible Analysis Architecture
+# ============================================================================
+
+class AnalysisToolRegistry:
+    """Registry for managing available analysis tools."""
+    
+    def __init__(self):
+        self._tools: Dict[str, BaseAnalysisTool] = {}
+        self._capabilities: Dict[str, AnalysisCapability] = {}
+    
+    def register(self, tool: BaseAnalysisTool) -> None:
+        """Register an analysis tool."""
+        if tool.name in self._tools:
+            raise ValueError(f"Tool '{tool.name}' already registered")
+        self._tools[tool.name] = tool
+        self._capabilities[tool.name] = tool.CAPABILITY
+    
+    def get_tool(self, name: str) -> Optional[BaseAnalysisTool]:
+        """Get a tool by name."""
+        return self._tools.get(name)
+    
+    def get_capability(self, name: str) -> Optional[AnalysisCapability]:
+        """Get capability info for a tool."""
+        return self._capabilities.get(name)
+    
+    def list_tools(self) -> List[Dict[str, Any]]:
+        """List all registered tools with their capabilities."""
+        return [
+            {
+                "name": name,
+                "analysis_type": tool.CAPABILITY.analysis_type.value,
+                "index_name": tool.CAPABILITY.index_name,
+                "required_roles": [r.value for r in tool.CAPABILITY.required_roles],
+                "formula": tool.CAPABILITY.formula,
+                "description": tool.CAPABILITY.description,
+                "limitations": tool.CAPABILITY.limitations,
+                "output_range": tool.CAPABILITY.output_range,
+            }
+            for name, tool in self._tools.items()
+        ]
+    
+    def find_tools_for_roles(self, available_roles: List[str]) -> List[str]:
+        """Find tools that can run with the given available spectral roles."""
+        available_set = set(available_roles)
+        return [
+            name for name, tool in self._tools.items()
+            if all(role in available_set for role in tool.required_roles)
+        ]
+    
+    def validate_analysis_request(self, tool_name: str, spectral_profile: DatasetSpectralProfile,
+                                   min_confidence: float = 0.5) -> Dict[str, Any]:
+        """Validate if an analysis can proceed with the given spectral profile."""
+        tool = self.get_tool(tool_name)
+        if not tool:
+            return {"can_proceed": False, "error": f"Unknown tool: {tool_name}"}
+        return tool.validate_bands(spectral_profile, min_confidence)
+
+
+# Global registry instance
+_tool_registry: Optional[AnalysisToolRegistry] = None
+
+
+def get_tool_registry() -> AnalysisToolRegistry:
+    """Get the global tool registry singleton."""
+    global _tool_registry
+    if _tool_registry is None:
+        _tool_registry = AnalysisToolRegistry()
+    return _tool_registry
+
+
+def register_analysis_tool(tool: BaseAnalysisTool) -> None:
+    """Register an analysis tool with the global registry."""
+    get_tool_registry().register(tool)
+
+
+# ============================================================================
+# Backward Compatibility
+# ============================================================================
+
 BaseTool = BaseAnalysisTool
 
 

@@ -6,18 +6,26 @@ from dataclasses import dataclass, field
 from enum import Enum
 import json as json_module
 
-from services import (
-    get_session_service,
-    get_graph_memory_service,
-    get_analysis_service,
-    get_database_service,
-    get_storage_service,
-)
-from services.session_service import SessionService
-from services.graph_memory_service import GraphMemoryService
-from services.analysis_service import AnalysisService
-from services.database_service import DatabaseService
-from services.storage_service import StorageService
+# Lazy imports to avoid circular dependencies
+def _get_session_service():
+    from services import get_session_service
+    return get_session_service()
+
+def _get_graph_memory_service():
+    from services import get_graph_memory_service
+    return get_graph_memory_service()
+
+def _get_analysis_service():
+    from services import get_analysis_service
+    return get_analysis_service()
+
+def _get_database_service():
+    from services import get_database_service
+    return get_database_service()
+
+def _get_storage_service():
+    from services import get_storage_service
+    return get_storage_service()
 
 from core.graph_memory import (
     GraphNodeType, GraphEdgeType, EntityType, GraphNode, GraphEdge, GraphMemory
@@ -72,6 +80,13 @@ class GraphMemoryQueryTool(MCPTool):
                         "type": "string",
                         "enum": ["ndvi", "ndwi", "mndwi", "evi", "savi", "vari", "ndbi", "ndsi", "land_cover", "water_detection"],
                         "description": "Analysis type for filtering"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of results to return (default 50, max 200)",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 50
                     }
                 },
                 "required": ["query_type"]
@@ -84,8 +99,9 @@ class GraphMemoryQueryTool(MCPTool):
     def _execute(self, input_data: Dict[str, Any], context: Dict[str, Any]) -> TypingAny:
         session_id = input_data.get("session_id") or context.get("session_id")
         query_type = input_data["query_type"]
+        limit = min(input_data.get("limit", 50), 200)  # Cap at 200
         
-        graph_service = get_graph_memory_service()
+        graph_service = _get_graph_memory_service()
         
         if not graph_service.is_available():
             return {"error": "Graph Memory not available", "session_id": session_id}
@@ -96,12 +112,15 @@ class GraphMemoryQueryTool(MCPTool):
         try:
             if query_type == "get_session_graph":
                 graph = graph_service.get_graph_for_session(session_id)
+                # Apply limit to nodes, prioritize recent ones
+                nodes = graph.nodes[:limit]
                 return {
                     "session_id": session_id,
                     "node_count": len(graph.nodes),
                     "edge_count": len(graph.edges),
-                    "nodes": [n.to_dict() for n in graph.nodes],
-                    "edges": [e.to_dict() for e in graph.edges]
+                    "nodes_returned": len(nodes),
+                    "nodes": [n.to_dict() for n in nodes],
+                    "edges": [e.to_dict() for e in graph.edges[:limit]]
                 }
             
             elif query_type == "find_analyses_for_image":
@@ -111,7 +130,8 @@ class GraphMemoryQueryTool(MCPTool):
                 analyses = graph_service.find_related_analyses(session_id, image_id)
                 return {
                     "image_id": image_id,
-                    "analyses": [a.to_dict() for a in analyses]
+                    "analyses_returned": len(analyses[:limit]),
+                    "analyses": [a.to_dict() for a in analyses[:limit]]
                 }
             
             elif query_type == "get_analysis_history":
@@ -119,6 +139,10 @@ class GraphMemoryQueryTool(MCPTool):
                 if not image_id:
                     return {"error": "image_id required for get_analysis_history"}
                 history = graph_service.get_analysis_history(session_id, image_id)
+                # Limit the analyses in history
+                for key in history:
+                    if isinstance(history[key], list):
+                        history[key] = history[key][:limit]
                 return {"image_id": image_id, "history": history}
             
             elif query_type == "get_result_for_analysis":
@@ -133,14 +157,22 @@ class GraphMemoryQueryTool(MCPTool):
                 if not result_id:
                     return {"error": "result_id required for get_artifacts_for_result"}
                 artifacts = graph_service.get_artifacts_for_result(session_id, result_id)
-                return {"result_id": result_id, "artifacts": [a.to_dict() for a in artifacts]}
+                return {
+                    "result_id": result_id,
+                    "artifacts_returned": len(artifacts[:limit]),
+                    "artifacts": [a.to_dict() for a in artifacts[:limit]]
+                }
             
             elif query_type == "find_analyses_by_type":
                 analysis_type = input_data.get("analysis_type")
                 if not analysis_type:
                     return {"error": "analysis_type required for find_analyses_by_type"}
                 analyses = graph_service.find_analyses_by_type(session_id, analysis_type)
-                return {"analysis_type": analysis_type, "analyses": [a.to_dict() for a in analyses]}
+                return {
+                    "analysis_type": analysis_type,
+                    "analyses_returned": len(analyses[:limit]),
+                    "analyses": [a.to_dict() for a in analyses[:limit]]
+                }
             
             elif query_type == "get_session_stats":
                 stats = graph_service.get_session_graph_stats(session_id)
@@ -241,7 +273,7 @@ class GraphMemoryWriteTool(MCPTool):
         session_id = input_data.get("session_id") or context.get("session_id")
         operation = input_data["operation"]
         
-        graph_service = get_graph_memory_service()
+        graph_service = _get_graph_memory_service()
         
         if not graph_service.is_available():
             return {"error": "Graph Memory not available", "session_id": session_id}
@@ -380,7 +412,7 @@ class AnalysisRetrieveTool(MCPTool):
         session_id = input_data.get("session_id") or context.get("session_id")
         query_type = input_data["query_type"]
         
-        analysis_service = get_analysis_service()
+        analysis_service = _get_analysis_service()
         
         if not analysis_service.is_available():
             return {"error": "Analysis service not available", "session_id": session_id}
@@ -486,7 +518,7 @@ class SessionManagementTool(MCPTool):
     def _execute(self, input_data: Dict[str, Any], context: Dict[str, Any]) -> TypingAny:
         operation = input_data["operation"]
         
-        session_service = get_session_service()
+        session_service = _get_session_service()
         
         if not session_service.is_available():
             return {"error": "Session service not available"}
@@ -575,7 +607,7 @@ class ImageInspectionTool(MCPTool):
         query_type = input_data["query_type"]
         image_id = input_data.get("image_id")
         
-        session_service = get_session_service()
+        session_service = _get_session_service()
         
         if not session_service.is_available():
             return {"error": "Session service not available"}
@@ -597,7 +629,7 @@ class ImageInspectionTool(MCPTool):
                 return {"image": image_record}
             
             elif query_type == "get_spectral_profile":
-                graph_service = get_graph_memory_service()
+                graph_service = _get_graph_memory_service()
                 if not graph_service.is_available():
                     return {"error": "Graph Memory not available"}
                 
@@ -650,7 +682,7 @@ class ImageInspectionTool(MCPTool):
                 return {"error": "Use check_ndwi_capability which includes MNDWI check"}
             
             elif query_type == "list_available_analyses":
-                graph_service = get_graph_memory_service()
+                graph_service = _get_graph_memory_service()
                 if not graph_service.is_available():
                     return {"error": "Graph Memory not available"}
                 
@@ -694,6 +726,85 @@ def register_all_tools(server: 'MCPServer') -> None:
         tool = tool_class()
         server.register_tool(tool)
         logger.info(f"Registered MCP tool: {tool.schema.name}")
+
+
+class ComparisonCreateTool(MCPTool):
+    """MCP tool for creating comparison records in Graph Memory."""
+    
+    def __init__(self):
+        schema = MCPToolSchema(
+            name="comparison_create",
+            description="Create a comparison between two analysis results and persist to Graph Memory",
+            category=MCPToolCategory.GRAPH_MEMORY,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Session ID (defaults to current session)"
+                    },
+                    "result_id_1": {
+                        "type": "string",
+                        "description": "First analysis result ID"
+                    },
+                    "result_id_2": {
+                        "type": "string",
+                        "description": "Second analysis result ID"
+                    },
+                    "comparison_data": {
+                        "type": "object",
+                        "description": "Comparison statistics and metadata from compare_analysis_results",
+                        "properties": {
+                            "analysis_type": {"type": "string"},
+                            "statistics_comparison": {"type": "object"},
+                            "compatibility": {"type": "object"},
+                            "band_mapping": {"type": "object"}
+                        },
+                        "required": ["analysis_type", "statistics_comparison"]
+                    }
+                },
+                "required": ["result_id_1", "result_id_2", "comparison_data"]
+            },
+            requires_auth=True,
+            requires_session=True
+        )
+        super().__init__(schema)
+    
+    def _execute(self, input_data: Dict[str, Any], context: Dict[str, Any]) -> TypingAny:
+        session_id = input_data.get("session_id") or context.get("session_id")
+        result_id_1 = input_data.get("result_id_1")
+        result_id_2 = input_data.get("result_id_2")
+        comparison_data = input_data.get("comparison_data")
+        
+        graph_service = _get_graph_memory_service()
+        
+        if not graph_service.is_available():
+            return {"error": "Graph Memory not available", "session_id": session_id}
+        
+        if not session_id:
+            return {"error": "session_id required"}
+        
+        if not result_id_1 or not result_id_2:
+            return {"error": "result_id_1 and result_id_2 required"}
+        
+        if not comparison_data:
+            return {"error": "comparison_data required"}
+        
+        try:
+            comparison_node = graph_service.create_comparison(
+                session_id=session_id,
+                result_id_1=result_id_1,
+                result_id_2=result_id_2,
+                comparison_data=comparison_data
+            )
+            return {"success": True, "comparison": comparison_node.to_dict()}
+        except Exception as e:
+            logger.error(f"comparison_create failed: {e}")
+            return {"error": str(e), "session_id": session_id}
+
+
+# Add to the registry list
+MCP_TOOLS.append(ComparisonCreateTool)
 
 
 def get_mcp_server() -> 'MCPServer':

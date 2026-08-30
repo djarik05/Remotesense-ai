@@ -18,6 +18,8 @@ class GraphNodeType(Enum):
     BAND = "band"
     SENSOR = "sensor"
     CONVERSATION_MESSAGE = "conversation_message"
+    COMPARISON = "comparison"
+    COMPARISON_RESULT = "comparison_result"
 
 
 class GraphEdgeType(Enum):
@@ -30,6 +32,8 @@ class GraphEdgeType(Enum):
     EXPLAINED_BY = "explained_by"   # Result explained by VLM Response
     REFERENCES = "references"       # Conversation references Result/Image
     BELONGS_TO = "belongs_to"       # Image belongs to Session
+    COMPARED_WITH = "compared_with" # Result compared with another Result
+    COMPARISON_OF = "comparison_of" # Comparison of two Results
 
 
 @dataclass
@@ -197,6 +201,8 @@ EDGE_INVERSE = {
     GraphEdgeType.EXPLAINED_BY: GraphEdgeType.REFERENCES,
     GraphEdgeType.REFERENCES: GraphEdgeType.EXPLAINED_BY,
     GraphEdgeType.BELONGS_TO: GraphEdgeType.CONTAINS,
+    GraphEdgeType.COMPARED_WITH: GraphEdgeType.COMPARED_WITH,  # Symmetric
+    GraphEdgeType.COMPARISON_OF: GraphEdgeType.COMPARISON_OF,  # Symmetric
 }
 
 

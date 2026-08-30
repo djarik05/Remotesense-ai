@@ -260,7 +260,7 @@ class TestGraphMemoryQueryTool:
 
     def test_execute_without_graph_memory(self):
         """Test execution when graph memory not available."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = False
             mock_get.return_value = mock_service
@@ -287,7 +287,7 @@ class TestGraphMemoryQueryTool:
 
     def test_execute_invalid_query_type(self):
         """Test execution fails with invalid query_type."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_get.return_value = mock_service
@@ -303,7 +303,7 @@ class TestGraphMemoryQueryTool:
 
     def test_execute_find_analyses_missing_image_id(self):
         """Test find_analyses_for_image requires image_id."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_get.return_value = mock_service
@@ -349,7 +349,7 @@ class TestGraphMemoryWriteTool:
 
     def test_execute_create_node_missing_fields(self):
         """Test create_node requires node_type, entity_id, entity_type."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_get.return_value = mock_service
@@ -365,7 +365,7 @@ class TestGraphMemoryWriteTool:
 
     def test_execute_create_edge_missing_fields(self):
         """Test create_edge requires source, target, edge_type."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_get.return_value = mock_service
@@ -399,7 +399,7 @@ class TestAnalysisRetrieveTool:
 
     def test_execute_get_latest_analysis(self):
         """Test get_latest_analysis query."""
-        with patch("services.mcp_tools.get_analysis_service") as mock_get:
+        with patch("services.mcp_tools._get_analysis_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.get_latest_result_for_session.return_value = None
@@ -416,7 +416,7 @@ class TestAnalysisRetrieveTool:
 
     def test_execute_get_analysis_by_id_missing_id(self):
         """Test get_analysis_by_id requires analysis_id."""
-        with patch("services.mcp_tools.get_analysis_service") as mock_get:
+        with patch("services.mcp_tools._get_analysis_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_get.return_value = mock_service
@@ -450,7 +450,7 @@ class TestSessionManagementTool:
 
     def test_execute_create_session(self):
         """Test create_session operation."""
-        with patch("services.mcp_tools.get_session_service") as mock_get:
+        with patch("services.mcp_tools._get_session_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.create_session.return_value = {"id": "new_session_id", "session_name": "Test Session"}
@@ -468,7 +468,7 @@ class TestSessionManagementTool:
 
     def test_execute_list_sessions(self):
         """Test list_sessions operation."""
-        with patch("services.mcp_tools.get_session_service") as mock_get:
+        with patch("services.mcp_tools._get_session_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.list_sessions.return_value = [{"id": "s1"}, {"id": "s2"}]
@@ -485,7 +485,7 @@ class TestSessionManagementTool:
 
     def test_execute_get_session_missing_id(self):
         """Test get_session requires session_id."""
-        with patch("services.mcp_tools.get_session_service") as mock_get:
+        with patch("services.mcp_tools._get_session_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_get.return_value = mock_service
@@ -519,7 +519,7 @@ class TestImageInspectionTool:
 
     def test_execute_no_image_found(self):
         """Test execution when no image found for session."""
-        with patch("services.mcp_tools.get_session_service") as mock_get:
+        with patch("services.mcp_tools._get_session_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.get_session_image.return_value = None
@@ -537,7 +537,7 @@ class TestImageInspectionTool:
 
     def test_execute_invalid_query_type(self):
         """Test execution fails with invalid query_type."""
-        with patch("services.mcp_tools.get_session_service") as mock_get:
+        with patch("services.mcp_tools._get_session_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.get_session_image.return_value = {"id": "img1"}
@@ -563,7 +563,7 @@ class TestMCPAuthorization:
 
     def test_cross_session_access_blocked(self):
         """Test that tools validate session ownership."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.get_node.return_value = None  # Node not found in session
@@ -598,7 +598,7 @@ class TestMCPAuthorization:
 
     def test_invalid_session_id_format(self):
         """Test that invalid session IDs are rejected."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.get_graph_for_session.return_value = Mock(nodes=[], edges=[])
@@ -656,7 +656,7 @@ class TestMCPIntegrationWithServices:
 
     def test_memory_query_get_session_graph(self):
         """Test memory_query get_session_graph with mocked graph service."""
-        with patch("services.mcp_tools.get_graph_memory_service") as mock_get:
+        with patch("services.mcp_tools._get_graph_memory_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             
@@ -684,7 +684,7 @@ class TestMCPIntegrationWithServices:
 
     def test_analysis_retrieve_get_analyses_for_session(self):
         """Test analysis_retrieve get_analyses_for_session."""
-        with patch("services.mcp_tools.get_analysis_service") as mock_get:
+        with patch("services.mcp_tools._get_analysis_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_result = Mock()
@@ -703,7 +703,7 @@ class TestMCPIntegrationWithServices:
 
     def test_image_inspection_get_metadata(self):
         """Test image_inspection get_metadata."""
-        with patch("services.mcp_tools.get_session_service") as mock_get:
+        with patch("services.mcp_tools._get_session_service") as mock_get:
             mock_service = Mock()
             mock_service.is_available.return_value = True
             mock_service.get_session_image.return_value = {

@@ -11,8 +11,11 @@ import json
 from core import MetadataParser, Orchestrator, create_vlm_engine, DatasetSpectralProfile
 from config import config
 from services import get_session_service, is_supabase_configured, is_supabase_admin_configured
-from visualization import apply_colormap, normalize_for_display, blend_images, create_side_by_side
-from tools import NDVITool, NDWITool
+from visualization import (
+    apply_colormap, normalize_for_display, blend_images, create_side_by_side,
+    create_geospatial_overlay, create_comparison_visualization
+)
+from tools import NDVITool, NDWITool, get_tool_registry
 from core.analysis_result import AnalysisType, AnalysisParameters, AnalysisStatus
 from core.spectral_bands import SpectralRole
 
@@ -139,6 +142,20 @@ def handle_image_upload(uploaded_file):
             st.session_state.current_image_record = image_record
             st.session_state.current_metadata = build_metadata_from_record(image_record)
             
+            # Add to orchestrator's session images
+            st.session_state.orchestrator.add_session_image(
+                image_id=image_record["id"],
+                metadata=st.session_state.current_metadata,
+                image_data=image_data
+            )
+            
+            # Set as active image
+            st.session_state.orchestrator.set_active_image(
+                image_id=image_record["id"],
+                metadata=st.session_state.current_metadata,
+                image_data=image_data
+            )
+            
             # Load chat history from database
             db_messages = st.session_state.session_service.get_conversation_history(st.session_state.session_id)
             st.session_state.chat_history = [
@@ -156,6 +173,18 @@ def handle_image_upload(uploaded_file):
             st.session_state.current_metadata = metadata
             st.session_state.chat_history = []
             
+            # Add to orchestrator
+            st.session_state.orchestrator.add_session_image(
+                image_id="memory_" + str(uuid.uuid4())[:8],
+                metadata=metadata,
+                image_data=image_data
+            )
+            st.session_state.orchestrator.set_active_image(
+                image_id="memory_" + str(uuid.uuid4())[:8],
+                metadata=metadata,
+                image_data=image_data
+            )
+            
             st.success(f"Loaded: {metadata['file_name']} ({metadata['width']}x{metadata['height']}, {metadata['band_count']} bands) (In-memory only)")
         
         # Common state updates
@@ -171,10 +200,6 @@ def handle_image_upload(uploaded_file):
                 st.session_state.current_image_full = image_data
         else:
             st.session_state.current_image_full = image_data
-        st.session_state.orchestrator.update_context(
-            metadata=st.session_state.current_metadata,
-            image_data=image_data
-        )
         st.session_state.analysis_layer = None
         st.session_state.view_mode = "original"
         
@@ -281,6 +306,34 @@ def render_image_viewer():
         st.info("👆 Upload a satellite image to begin analysis")
         return
     
+    # Show image selector if multiple images in session
+    session_images = st.session_state.orchestrator.get_session_image_ids()
+    if len(session_images) > 1:
+        st.markdown("**📂 Session Images:**")
+        img_cols = st.columns(min(len(session_images), 4))
+        for i, img_id in enumerate(session_images):
+            with img_cols[i % 4]:
+                meta = st.session_state.orchestrator.get_session_image_metadata(img_id)
+                active = img_id == st.session_state.orchestrator.context.current_image_id
+                label = f"{'🟢 ' if active else ''}{meta.get('file_name', img_id[:8])}"
+                if st.button(label, key=f"select_img_{img_id}", use_container_width=True):
+                    # Switch active image
+                    img_meta = st.session_state.orchestrator.get_session_image_metadata(img_id)
+                    img_data = None
+                    if st.session_state.persistence_available and st.session_state.session_id:
+                        # Load from storage
+                        img_record = st.session_state.session_service.get_image(img_id)
+                        if img_record:
+                            img_data, preview = st.session_state.session_service.load_image_from_storage(img_record["storage_path"])
+                    if img_data is not None:
+                        st.session_state.orchestrator.set_active_image(img_id, img_meta, img_data)
+                        st.session_state.current_metadata = img_meta
+                        st.session_state.current_image = img_data
+                        st.session_state.image_preview = preview
+                        st.session_state.current_image_record = img_record if st.session_state.persistence_available else None
+                        st.session_state.analysis_layer = None
+                        st.rerun()
+    
     col1, col2, col3, col4 = st.columns(4)
     with col1:
         if st.button("📷 Original", use_container_width=True, type="primary" if st.session_state.view_mode == "original" else "secondary"):
@@ -298,6 +351,11 @@ def render_image_viewer():
         if st.button("↔️ Side-by-Side", use_container_width=True, type="primary" if st.session_state.view_mode == "sidebyside" else "secondary"):
             st.session_state.view_mode = "sidebyside"
             st.rerun()
+    
+    # Show comparison view if we have comparison data
+    if st.session_state.view_mode == "comparison" and st.session_state.get("comparison_visualization"):
+        st.image(st.session_state.comparison_visualization, use_column_width=True, caption="Comparison Visualization")
+        return
     
     if st.session_state.view_mode == "overlay" and st.session_state.analysis_layer is not None:
         st.session_state.opacity = st.slider(
@@ -318,6 +376,32 @@ def render_image_viewer():
     elif st.session_state.view_mode == "sidebyside" and st.session_state.analysis_layer is not None:
         sidebyside = create_side_by_side(st.session_state.image_preview, st.session_state.analysis_layer)
         st.image(sidebyside, use_column_width=True, caption="Side-by-Side Comparison")
+    
+    elif st.session_state.view_mode == "geospatial" and st.session_state.analysis_layer is not None:
+        # Geospatial overlay with coordinate info
+        metadata = st.session_state.current_metadata
+        bounds = metadata.get("bounds")
+        crs = metadata.get("crs")
+        if bounds:
+            # Parse bounds string
+            try:
+                bounds_str = bounds.strip("[]")
+                bounds_vals = [float(x.strip()) for x in bounds_str.split(",")]
+                if len(bounds_vals) == 4:
+                    geo_overlay = create_geospatial_overlay(
+                        st.session_state.image_preview,
+                        st.session_state.analysis_layer,
+                        metadata,
+                        bounds=tuple(bounds_vals),
+                        crs=crs
+                    )
+                    st.image(geo_overlay, use_column_width=True, caption="Geospatial Overlay")
+                else:
+                    st.image(st.session_state.analysis_layer, use_column_width=True, caption="Analysis (bounds format unrecognized)")
+            except Exception:
+                st.image(st.session_state.analysis_layer, use_column_width=True, caption="Analysis (geospatial info unavailable)")
+        else:
+            st.image(st.session_state.analysis_layer, use_column_width=True, caption="Analysis (no geospatial bounds)")
     
     elif st.session_state.analysis_layer is None and st.session_state.view_mode != "original":
         st.info("Run an analysis first to generate visualization layer")
@@ -397,14 +481,94 @@ def process_chat_response():
                 intent = routing["intent"]
                 needs_analysis = routing["needs_analysis"]
                 needs_memory = routing["needs_memory"]
+                needs_comparison = routing.get("needs_comparison", False)
+                needs_image_management = routing.get("needs_image_management", False)
                 memory_data = routing["memory_data"]
                 analysis_result = routing["analysis_result"]
+                comparison_result = routing.get("comparison_result")
+                compat = routing.get("compatibility")
                 tool_message = routing["tool_message"]
+                target_image_ids = routing.get("target_image_ids", [])
                 
                 # If we have memory data, include it in context for VLM
                 context_summary = st.session_state.orchestrator.get_context_summary()
                 if memory_data and "error" not in memory_data:
                     context_summary += f"\n\nGraph Memory Context:\n{json.dumps(memory_data, indent=2, default=str)}"
+                
+                # Handle image management requests
+                if needs_image_management:
+                    # Handle image switching, listing, etc.
+                    session_images = st.session_state.orchestrator.get_session_image_ids()
+                    if len(session_images) > 1:
+                        response = f"Session has {len(session_images)} images:\n"
+                        for img_id in session_images:
+                            meta = st.session_state.orchestrator.get_session_image_metadata(img_id)
+                            active = " (ACTIVE)" if img_id == st.session_state.orchestrator.context.current_image_id else ""
+                            response += f"• {meta.get('file_name', img_id[:8])}{active}\n"
+                        response += "\nTo switch images, click on the image selector above or ask me to switch to a specific image."
+                    else:
+                        response = "Only one image in this session. Upload another image to enable multi-image operations."
+                    
+                    st.session_state.chat_history.append({"role": "assistant", "content": response})
+                    st.session_state.orchestrator.update_context(assistant_response=response)
+                    st.session_state.processing = False
+                    st.rerun()
+                    return
+                
+                # Handle comparison requests
+                if needs_comparison and comparison_result:
+                    # We have a comparison result - display it
+                    comp = comparison_result
+                    stats_comp = comp.get("statistics_comparison", {})
+                    
+                    response = f"## {comp.get('analysis_type', 'Analysis')} Comparison\n\n"
+                    response += f"**Image 1:** {comp.get('image_1', {}).get('name', 'Unknown')} (Analysis ID: {comp.get('image_1', {}).get('analysis_id', 'N/A')[:8]}...)\n"
+                    response += f"**Image 2:** {comp.get('image_2', {}).get('name', 'Unknown')} (Analysis ID: {comp.get('image_2', {}).get('analysis_id', 'N/A')[:8]}...)\n\n"
+                    
+                    if stats_comp:
+                        response += "**Statistics Comparison:**\n"
+                        for key, vals in stats_comp.items():
+                            if vals.get("difference") is not None:
+                                diff = vals["difference"]
+                                pct = vals.get("percent_change")
+                                response += f"• {key}: Image 1={vals['image_1']:.4f}, Image 2={vals['image_2']:.4f}, Δ={diff:+.4f}"
+                                if pct is not None:
+                                    response += f" ({pct:+.1f}%)"
+                                response += "\n"
+                    
+                    # Band mapping comparison
+                    band_mapping = comp.get("band_mapping", {})
+                    if band_mapping:
+                        response += "\n**Band Mapping Comparison:**\n"
+                        for img_key in ["image_1", "image_2"]:
+                            bm_list = band_mapping.get(img_key, [])
+                            if bm_list:
+                                img_name = comp.get(img_key, {}).get("name", img_key)
+                                response += f"{img_name}:\n"
+                                for bm in bm_list:
+                                    response += f"  • {bm['role']}: Band {bm['band_index']+1} ({bm['band_name']}) [conf: {bm['confidence']:.1f}]\n"
+                    
+                    # Compatibility info
+                    if compat:
+                        if compat.get("warnings"):
+                            response += "\n⚠️ **Compatibility Warnings:**\n"
+                            for w in compat["warnings"]:
+                                response += f"• {w}\n"
+                        if compat.get("issues"):
+                            response += "\n❌ **Compatibility Issues:**\n"
+                            for i in compat["issues"]:
+                                response += f"• {i}\n"
+                    
+                    # Store comparison for visualization
+                    if st.session_state.persistence_available and st.session_state.session_id:
+                        # Load both images for comparison visualization
+                        pass  # Could be enhanced later
+                    
+                    st.session_state.chat_history.append({"role": "assistant", "content": response})
+                    st.session_state.orchestrator.update_context(assistant_response=response)
+                    st.session_state.processing = False
+                    st.rerun()
+                    return
                 
                 # Check if we need to run a new analysis
                 can_use_tool = False
@@ -416,53 +580,65 @@ def process_chat_response():
                     
                     # Select the appropriate tool
                     if intent.suggested_tool == "ndvi":
-                        tool = NDVITool()
                         analysis_type = AnalysisType.NDVI
                     elif intent.suggested_tool == "ndwi":
-                        tool = NDWITool()
                         analysis_type = AnalysisType.NDWI
+                    elif intent.suggested_tool == "evi":
+                        analysis_type = AnalysisType.EVI
+                    elif intent.suggested_tool == "savi":
+                        analysis_type = AnalysisType.SAVI
+                    elif intent.suggested_tool == "vari":
+                        analysis_type = AnalysisType.VARI
+                    elif intent.suggested_tool == "ndbi":
+                        analysis_type = AnalysisType.NDBI
+                    elif intent.suggested_tool == "ndsi":
+                        analysis_type = AnalysisType.NDSI
                     else:
-                        tool = None
                         analysis_type = None
                     
-                    if tool:
-                        # Define tool execution function
-                        def execute_tool(img_data, meta, params):
-                            return tool.execute(img_data, meta, st.session_state.orchestrator.get_spectral_profile(meta), params)
+                    if analysis_type:
+                        # Get tool from registry
+                        registry = get_tool_registry()
+                        tool = registry.get_tool(intent.suggested_tool)
                         
-                        parameters = AnalysisParameters(
-                            custom_params={"nodata": meta.get("nodata")} if (meta := st.session_state.current_metadata) else {}
-                        )
-                        
-                        # Use full-band data for scientific analysis
-                        analysis_image_data = st.session_state.get("current_image_full", st.session_state.current_image)
-                        
-                        new_analysis_result = st.session_state.session_service.execute_and_persist_analysis(
-                            session_id=st.session_state.session_id,
-                            image_id=image_id,
-                            image_data=analysis_image_data,
-                            metadata=st.session_state.current_metadata,
-                            analysis_type=analysis_type,
-                            tool_name=intent.suggested_tool,
-                            tool_execute_fn=execute_tool,
-                            parameters=parameters,
-                        )
-                        
-                        if new_analysis_result.is_successful():
-                            can_use_tool = True
-                            analysis_result = new_analysis_result
-                            # Create visualization for UI
-                            viz_artifact = analysis_result.get_visualization_artifact()
-                            if viz_artifact:
-                                # Download and display
-                                try:
-                                    viz_bytes = st.session_state.session_service.storage.download_artifact(viz_artifact.storage_path)
-                                    from PIL import Image
-                                    import io
-                                    pil_img = Image.open(io.BytesIO(viz_bytes))
-                                    st.session_state.analysis_layer = np.array(pil_img)
-                                except Exception:
-                                    pass
+                        if tool:
+                            # Define tool execution function
+                            def execute_tool(img_data, meta, params):
+                                return tool.execute(img_data, meta, st.session_state.orchestrator.get_spectral_profile(meta), params)
+                            
+                            parameters = AnalysisParameters(
+                                custom_params={"nodata": meta.get("nodata")} if (meta := st.session_state.current_metadata) else {}
+                            )
+                            
+                            # Use full-band data for scientific analysis
+                            analysis_image_data = st.session_state.get("current_image_full", st.session_state.current_image)
+                            
+                            new_analysis_result = st.session_state.session_service.execute_and_persist_analysis(
+                                session_id=st.session_state.session_id,
+                                image_id=image_id,
+                                image_data=analysis_image_data,
+                                metadata=st.session_state.current_metadata,
+                                analysis_type=analysis_type,
+                                tool_name=intent.suggested_tool,
+                                tool_execute_fn=execute_tool,
+                                parameters=parameters,
+                            )
+                            
+                            if new_analysis_result.is_successful():
+                                can_use_tool = True
+                                analysis_result = new_analysis_result
+                                # Create visualization for UI
+                                viz_artifact = analysis_result.get_visualization_artifact()
+                                if viz_artifact:
+                                    # Download and display
+                                    try:
+                                        viz_bytes = st.session_state.session_service.storage.download_artifact(viz_artifact.storage_path)
+                                        from PIL import Image
+                                        import io
+                                        pil_img = Image.open(io.BytesIO(viz_bytes))
+                                        st.session_state.analysis_layer = np.array(pil_img)
+                                    except Exception:
+                                        pass
                 
                 # Prepare response
                 if can_use_tool and analysis_result:
@@ -503,6 +679,9 @@ def process_chat_response():
                         # Tool was needed but couldn't run - inform user
                         if tool_message:
                             enhanced_prompt += f"\n\nNote: {tool_message}"
+                    
+                    if needs_memory and memory_data:
+                        enhanced_prompt += f"\n\nGraph Memory Context:\n{json.dumps(memory_data, indent=2, default=str)}"
                     
                     response = st.session_state.vlm_engine.analyze(
                         st.session_state.current_image,
@@ -552,9 +731,9 @@ def process_chat_response():
                         )
                     except Exception:
                         pass
-    
-    st.session_state.processing = False
-    st.rerun()
+        
+        st.session_state.processing = False
+        st.rerun()
 
 
 def render_example_prompts():
@@ -597,26 +776,36 @@ def render_example_prompts():
     if st.session_state.current_metadata:
         spectral_profile = st.session_state.orchestrator.get_spectral_profile(st.session_state.current_metadata)
         
-        can_ndvi = spectral_profile.can_compute_ndvi()
-        can_ndwi = spectral_profile.can_compute_ndwi()
-        can_mndwi = spectral_profile.can_compute_mndwi()
+        # Check capabilities for all supported analyses
+        registry = get_tool_registry()
+        available_tools = registry.list_tools()
         
-        if can_ndvi or can_ndwi or can_mndwi:
+        can_analyze = {}
+        for tool_info in available_tools:
+            tool_name = tool_info["name"]
+            required_roles = tool_info["required_roles"]
+            can_run = all(spectral_profile.has_role(SpectralRole(r)) for r in required_roles)
+            can_analyze[tool_name] = can_run
+        
+        # Show available analyses
+        available = [(name, info) for name, info in can_analyze.items() if info]
+        if available:
             st.markdown("**Scientific Analysis:**")
-            cols = st.columns(3)
-            
-            if can_ndvi:
-                with cols[0]:
-                    if st.button("Calculate NDVI", use_container_width=True, disabled=st.session_state.processing or not st.session_state.current_image):
-                        st.session_state.chat_history.append({"role": "user", "content": "Calculate NDVI"})
-                        st.session_state.orchestrator.update_context(user_message="Calculate NDVI")
+            cols = st.columns(min(len(available), 4))
+            for i, (tool_name, tool_info) in enumerate(available):
+                with cols[i % 4]:
+                    if st.button(f"Calculate {tool_info['index_name']}", use_container_width=True, 
+                                disabled=st.session_state.processing or not st.session_state.current_image,
+                                help=tool_info["description"]):
+                        st.session_state.chat_history.append({"role": "user", "content": f"Calculate {tool_info['index_name']}"})
+                        st.session_state.orchestrator.update_context(user_message=f"Calculate {tool_info['index_name']}")
                         if st.session_state.persistence_available and st.session_state.session_id:
                             try:
                                 image_id = st.session_state.current_image_record["id"] if st.session_state.current_image_record else None
-                                intent = st.session_state.orchestrator.classify_intent("Calculate NDVI", st.session_state.current_metadata)
+                                intent = st.session_state.orchestrator.classify_intent(f"Calculate {tool_info['index_name']}", st.session_state.current_metadata)
                                 st.session_state.session_service.add_user_message(
                                     session_id=st.session_state.session_id,
-                                    content="Calculate NDVI",
+                                    content=f"Calculate {tool_info['index_name']}",
                                     image_id=image_id,
                                     intent_type=intent.type.value
                                 )
@@ -624,46 +813,52 @@ def render_example_prompts():
                                 st.warning(f"Could not save message: {e}")
                         st.session_state.processing = True
                         st.rerun()
+        
+        # Multi-image comparison button
+        session_images = st.session_state.orchestrator.get_session_image_ids()
+        if len(session_images) >= 2:
+            st.markdown("**Multi-Image Analysis:**")
+            cols = st.columns(2)
+            with cols[0]:
+                if st.button("🔍 Compare Images", use_container_width=True, disabled=st.session_state.processing):
+                    # Create a comparison prompt using the two most recent images
+                    prompt = "Compare the vegetation index between the two images"
+                    st.session_state.chat_history.append({"role": "user", "content": prompt})
+                    st.session_state.orchestrator.update_context(user_message=prompt)
+                    if st.session_state.persistence_available and st.session_state.session_id:
+                        try:
+                            image_id = st.session_state.current_image_record["id"] if st.session_state.current_image_record else None
+                            intent = st.session_state.orchestrator.classify_intent(prompt, st.session_state.current_metadata)
+                            st.session_state.session_service.add_user_message(
+                                session_id=st.session_state.session_id,
+                                content=prompt,
+                                image_id=image_id,
+                                intent_type=intent.type.value
+                            )
+                        except Exception as e:
+                            st.warning(f"Could not save message: {e}")
+                    st.session_state.processing = True
+                    st.rerun()
             
-            if can_ndwi:
-                with cols[1]:
-                    if st.button("Calculate NDWI", use_container_width=True, disabled=st.session_state.processing or not st.session_state.current_image):
-                        st.session_state.chat_history.append({"role": "user", "content": "Calculate NDWI"})
-                        st.session_state.orchestrator.update_context(user_message="Calculate NDWI")
-                        if st.session_state.persistence_available and st.session_state.session_id:
-                            try:
-                                image_id = st.session_state.current_image_record["id"] if st.session_state.current_image_record else None
-                                intent = st.session_state.orchestrator.classify_intent("Calculate NDWI", st.session_state.current_metadata)
-                                st.session_state.session_service.add_user_message(
-                                    session_id=st.session_state.session_id,
-                                    content="Calculate NDWI",
-                                    image_id=image_id,
-                                    intent_type=intent.type.value
-                                )
-                            except Exception as e:
-                                st.warning(f"Could not save message: {e}")
-                        st.session_state.processing = True
-                        st.rerun()
-            
-            if can_mndwi and not can_ndwi:
-                with cols[2]:
-                    if st.button("Calculate MNDWI", use_container_width=True, disabled=st.session_state.processing or not st.session_state.current_image):
-                        st.session_state.chat_history.append({"role": "user", "content": "Calculate MNDWI"})
-                        st.session_state.orchestrator.update_context(user_message="Calculate MNDWI")
-                        if st.session_state.persistence_available and st.session_state.session_id:
-                            try:
-                                image_id = st.session_state.current_image_record["id"] if st.session_state.current_image_record else None
-                                intent = st.session_state.orchestrator.classify_intent("Calculate MNDWI", st.session_state.current_metadata)
-                                st.session_state.session_service.add_user_message(
-                                    session_id=st.session_state.session_id,
-                                    content="Calculate MNDWI",
-                                    image_id=image_id,
-                                    intent_type=intent.type.value
-                                )
-                            except Exception as e:
-                                st.warning(f"Could not save message: {e}")
-                        st.session_state.processing = True
-                        st.rerun()
+            with cols[1]:
+                if st.button("📊 List Session Images", use_container_width=True, disabled=st.session_state.processing):
+                    prompt = "List all images in this session"
+                    st.session_state.chat_history.append({"role": "user", "content": prompt})
+                    st.session_state.orchestrator.update_context(user_message=prompt)
+                    if st.session_state.persistence_available and st.session_state.session_id:
+                        try:
+                            image_id = st.session_state.current_image_record["id"] if st.session_state.current_image_record else None
+                            intent = st.session_state.orchestrator.classify_intent(prompt, st.session_state.current_metadata)
+                            st.session_state.session_service.add_user_message(
+                                session_id=st.session_state.session_id,
+                                content=prompt,
+                                image_id=image_id,
+                                intent_type=intent.type.value
+                            )
+                        except Exception as e:
+                            st.warning(f"Could not save message: {e}")
+                    st.session_state.processing = True
+                    st.rerun()
 
 
 def render_metrics_panel():

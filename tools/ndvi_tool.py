@@ -1,41 +1,46 @@
 """NDVI analysis tool for remote sensing."""
 from typing import Dict, Any, Optional, Tuple, List
 import numpy as np
-from tools.base_tool import BaseAnalysisTool, AnalysisTool
+import cv2
+from tools.base_tool import BaseAnalysisTool, AnalysisTool, register_analysis_tool, AnalysisCapability
 from core.analysis_result import AnalysisParameters, AnalysisStatistics
-from core.spectral_bands import SpectralRole
+from core.analysis_result import AnalysisType
+from core.spectral_bands import SpectralRole, DatasetSpectralProfile
+from visualization import normalize_for_display
 
 
 class NDVITool(BaseAnalysisTool):
     """Tool for calculating NDVI (Normalized Difference Vegetation Index)."""
     
-    def __init__(self):
-        super().__init__(
-            name="ndvi",
-            analysis_type="ndvi",
-            required_roles=[SpectralRole.RED.value, SpectralRole.NIR.value]
-        )
-        self.red_band_aliases = {"red", "r", "band 1", "b1", "b01"}
-        self.nir_band_aliases = {"nir", "near infrared", "near-infrared", "n", "band 4", "b4", "b04"}
+    CAPABILITY = AnalysisCapability(
+        analysis_type=AnalysisType.NDVI,
+        index_name="NDVI",
+        formula="(NIR - Red) / (NIR + Red)",
+        required_roles=[SpectralRole.RED, SpectralRole.NIR],
+        description="Normalized Difference Vegetation Index for vegetation health assessment",
+        limitations=[
+            "Requires Red and NIR spectral bands",
+            "Sensitive to atmospheric effects (aerosols, water vapor)",
+            "Soil background can affect values in sparse vegetation",
+            "Saturation at high biomass levels (NDVI > 0.7)",
+            "Does not account for canopy structure or leaf angle distribution"
+        ],
+        output_range=(-1.0, 1.0),
+        default_visualization_colormap=cv2.COLORMAP_RdYlGn if hasattr(cv2, 'COLORMAP_RdYlGn') else cv2.COLORMAP_JET,
+        classification_thresholds={
+            "water": (-1.0, 0.0),
+            "bare_soil": (0.0, 0.1),
+            "sparse_vegetation": (0.1, 0.3),
+            "moderate_vegetation": (0.3, 0.5),
+            "dense_vegetation": (0.5, 1.0),
+        }
+    )
     
     def get_output_raster_key(self) -> str:
         return "ndvi_data"
     
     def get_visualization_key(self) -> str:
         return "ndvi_visualization"
-    
-    def create_visualization(self, result_array: np.ndarray) -> np.ndarray:
-        """Create RGB visualization from NDVI array using a colormap."""
-        import cv2
-        from visualization import normalize_for_display
-        
-        normalized = normalize_for_display(result_array)
-        # Use COLORMAP_JET as fallback (RdYlGn not available in all OpenCV versions)
-        try:
-            colored = cv2.applyColorMap(normalized, cv2.COLORMAP_RdYlGn)
-        except AttributeError:
-            colored = cv2.applyColorMap(normalized, cv2.COLORMAP_JET)
-        return cv2.cvtColor(colored, cv2.COLOR_BGR2RGB)
     
     def compute(self, image_data: np.ndarray, band_mapping: Dict[str, int],
                 parameters: AnalysisParameters = None, spectral_profile: DatasetSpectralProfile = None) -> Tuple[np.ndarray, AnalysisStatistics]:
@@ -138,6 +143,10 @@ class NDVITool(BaseAnalysisTool):
         return (f"NDVI calculation requires Red and Near-Infrared (NIR) spectral bands. "
                 f"Available bands: {', '.join(band_names) if band_names else 'Unknown'}. "
                 f"Cannot compute NDVI without appropriate multispectral data.")
+
+
+# Register the tool
+register_analysis_tool(NDVITool())
 
 
 # Backward compatibility alias

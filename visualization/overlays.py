@@ -1,6 +1,6 @@
 import numpy as np
 import cv2
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict, Any
 import matplotlib.pyplot as plt
 import matplotlib
 matplotlib.use('Agg')
@@ -144,3 +144,109 @@ def blend_images(img1: np.ndarray, img2: np.ndarray, alpha: float = 0.5) -> np.n
         img2 = cv2.resize(img2, (img1.shape[1], img1.shape[0]))
     
     return cv2.addWeighted(img1, 1 - alpha, img2, alpha, 0).astype(np.uint8)
+
+
+def create_geospatial_overlay(base_image: np.ndarray, index_data: np.ndarray,
+                               metadata: Dict[str, Any],
+                               bounds: Optional[Tuple[float, float, float, float]] = None,
+                               crs: Optional[str] = None) -> np.ndarray:
+    """
+    Create a geospatially-aware overlay with coordinate information.
+    
+    Args:
+        base_image: Base RGB image
+        index_data: Index data array (same spatial dimensions)
+        metadata: Image metadata with geospatial info
+        bounds: (minx, miny, maxx, maxy) geographic bounds
+        crs: Coordinate reference system
+        
+    Returns:
+        RGB overlay with coordinate grid/info
+    """
+    # Create the index visualization
+    index_vis = create_index_visualization(index_data)
+    
+    # Blend with base image
+    blended = blend_images(base_image, index_vis, alpha=0.6)
+    
+    # Add coordinate annotations if available
+    if bounds and crs:
+        h, w = blended.shape[:2]
+        minx, miny, maxx, maxy = bounds
+        
+        # Add coordinate text
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        coord_text = f"CRS: {crs}"
+        cv2.putText(blended, coord_text, (10, h - 60), font, 0.6, (255, 255, 255), 2)
+        cv2.putText(blended, coord_text, (10, h - 60), font, 0.6, (0, 0, 0), 1)
+        
+        bounds_text = f"Bounds: [{minx:.4f}, {miny:.4f}, {maxx:.4f}, {maxy:.4f}]"
+        cv2.putText(blended, bounds_text, (10, h - 35), font, 0.5, (255, 255, 255), 2)
+        cv2.putText(blended, bounds_text, (10, h - 35), font, 0.5, (0, 0, 0), 1)
+        
+        # Add corner coordinates
+        corners = [
+            (f"TL: {minx:.4f}, {maxy:.4f}", (10, 30)),
+            (f"TR: {maxx:.4f}, {maxy:.4f}", (w - 200, 30)),
+            (f"BL: {minx:.4f}, {miny:.4f}", (10, h - 10)),
+            (f"BR: {maxx:.4f}, {miny:.4f}", (w - 200, h - 10)),
+        ]
+        for text, pos in corners:
+            cv2.putText(blended, text, pos, font, 0.4, (255, 255, 255), 1)
+    
+    return blended
+
+
+def create_comparison_visualization(image_1: np.ndarray, image_2: np.ndarray,
+                                     index_1: np.ndarray, index_2: np.ndarray,
+                                     diff_data: np.ndarray,
+                                     labels: Tuple[str, str] = ("Image 1", "Image 2"),
+                                     index_name: str = "Index") -> np.ndarray:
+    """
+    Create a 3-panel comparison visualization: Image 1, Image 2, Difference.
+    
+    Args:
+        image_1, image_2: Base RGB images
+        index_1, index_2: Index data for each image
+        diff_data: Difference array (index_2 - index_1)
+        labels: Labels for the two images
+        index_name: Name of the index (NDVI, NDWI, etc.)
+        
+    Returns:
+        Combined comparison visualization
+    """
+    # Create visualizations for each index
+    vis_1 = create_index_visualization(index_1)
+    vis_2 = create_index_visualization(index_2)
+    
+    # Create difference visualization (diverging colormap)
+    diff_vis = create_index_visualization(diff_data, vmin=-1, vmax=1, 
+                                           colormap=cv2.COLORMAP_RdBu if hasattr(cv2, 'COLORMAP_RdBu') else cv2.COLORMAP_JET)
+    
+    # Create side-by-side for base images
+    base_combined = create_side_by_side(image_1, image_2, labels, gap=10)
+    
+    # Create side-by-side for index visualizations
+    index_combined = create_side_by_side(vis_1, vis_2, 
+                                          (f"{labels[0]} {index_name}", f"{labels[1]} {index_name}"), gap=10)
+    
+    # Add difference as third panel
+    h_diff, w_diff = diff_vis.shape[:2]
+    h_base = base_combined.shape[0]
+    
+    # Resize diff to match height
+    if h_diff != h_base:
+        diff_vis = cv2.resize(diff_vis, (int(w_diff * h_base / h_diff), h_base))
+    
+    gap_arr = np.ones((h_base, 10, 3), dtype=np.uint8) * 200
+    combined = np.hstack([base_combined, gap_arr, index_combined, gap_arr, diff_vis])
+    
+    # Add header
+    header_height = 50
+    header = np.ones((header_height, combined.shape[1], 3), dtype=np.uint8) * 240
+    combined = np.vstack([header, combined])
+    
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(combined, f"{index_name} Comparison: {labels[0]} vs {labels[1]}", (20, 35), font, 1.0, (50, 50, 50), 2)
+    
+    return combined

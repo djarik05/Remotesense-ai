@@ -1,10 +1,12 @@
 """Orchestrator for intent recognition, analysis routing, and context management."""
-from typing import Dict, Any, List, Optional, Literal
+from typing import Dict, Any, List, Optional, Literal, TYPE_CHECKING
 from enum import Enum
 from dataclasses import dataclass, field
 import json
 
-from tools import NDVITool, NDWITool
+if TYPE_CHECKING:
+    from tools import NDVITool, NDWITool
+
 from core.spectral_bands import (
     DatasetSpectralProfile, 
     SpectralRole, 
@@ -15,6 +17,10 @@ from core.analysis_result import AnalysisResult, AnalysisStatus, AnalysisType
 from services.mcp_tools import get_mcp_server
 from services.mcp_server import MCPToolCategory
 
+from services.session_service import get_session_service
+from services.graph_memory_service import get_graph_memory_service
+from core.nl_intent import StructuredAnalyticalRequest, WorkflowExecutionResult, WorkflowStatus
+
 
 class IntentType(Enum):
     VEGETATION = "vegetation"
@@ -24,6 +30,8 @@ class IntentType(Enum):
     CHANGE_DETECT = "change_detection"
     GENERAL_VLM = "general_vlm"
     METADATA = "metadata"
+    COMPARISON = "comparison"
+    IMAGE_MANAGEMENT = "image_management"
 
 
 @dataclass
@@ -34,6 +42,7 @@ class Intent:
     required_roles: List[str] = field(default_factory=list)  # SpectralRole values
     fallback_available: bool = True
     suggested_tool: Optional[str] = None
+    target_image_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -50,6 +59,7 @@ class Orchestrator:
     
     def __init__(self):
         self.context = AnalysisContext()
+        self.session_images: Dict[str, Dict[str, Any]] = {}  # image_id -> {metadata, image_data}
         self.intent_keywords = {
             IntentType.VEGETATION: [
                 "vegetation", "plant", "green", "ndvi", "vari", "evi", "vegetation index",
@@ -75,6 +85,14 @@ class Orchestrator:
                 "metadata", "information", "properties", "details", "specs",
                 "resolution", "crs", "coordinate", "band", "acquisition"
             ],
+            IntentType.COMPARISON: [
+                "compare", "comparison", "difference", "change", "versus", "vs",
+                "between", "relative", "how does", "compared to"
+            ],
+            IntentType.IMAGE_MANAGEMENT: [
+                "switch", "change image", "other image", "next image", "previous image",
+                "list images", "show images", "select image", "active image"
+            ],
         }
         
         # Map intent types to required spectral roles
@@ -84,6 +102,8 @@ class Orchestrator:
             IntentType.LANDCOVER: [SpectralRole.RED.value, SpectralRole.GREEN.value, SpectralRole.BLUE.value],
             IntentType.OBJECT_DETECT: [SpectralRole.RED.value, SpectralRole.GREEN.value, SpectralRole.BLUE.value],
             IntentType.CHANGE_DETECT: [SpectralRole.RED.value, SpectralRole.GREEN.value, SpectralRole.BLUE.value],
+            IntentType.COMPARISON: [],  # Depends on the analysis type being compared
+            IntentType.IMAGE_MANAGEMENT: [],
         }
         
         # Map intent types to analysis tools
@@ -92,7 +112,8 @@ class Orchestrator:
             IntentType.WATER: "ndwi",
         }
     
-    def classify_intent(self, query: str, metadata: Dict[str, Any] = None) -> Intent:
+    def classify_intent(self, query: str, metadata: Dict[str, Any] = None, 
+                       session_images: Dict[str, Dict[str, Any]] = None) -> Intent:
         """Classify user query into intent type with spectral role requirements."""
         query_lower = query.lower()
         scores = {}
@@ -115,6 +136,25 @@ class Orchestrator:
         required_roles = self.role_requirements.get(best_intent, [])
         suggested_tool = self.tool_map.get(best_intent)
         
+        # For COMPARISON intent, determine target images and analysis type
+        target_image_ids = []
+        if best_intent == IntentType.COMPARISON and session_images:
+            # Find which analysis type is being compared
+            if "ndvi" in query_lower or "vegetation" in query_lower:
+                suggested_tool = "ndvi"
+                required_roles = [SpectralRole.RED.value, SpectralRole.NIR.value]
+            elif "ndwi" in query_lower or "water" in query_lower:
+                suggested_tool = "ndwi"
+                required_roles = [SpectralRole.GREEN.value, SpectralRole.NIR.value]
+            
+            # Get all image IDs from session
+            target_image_ids = list(session_images.keys())
+        
+        # For IMAGE_MANAGEMENT, no spectral roles needed
+        if best_intent == IntentType.IMAGE_MANAGEMENT:
+            required_roles = []
+            suggested_tool = None
+        
         # Check spectral availability if metadata provided
         fallback_available = True
         if metadata and required_roles:
@@ -128,7 +168,8 @@ class Orchestrator:
             confidence=confidence,
             required_roles=required_roles,
             fallback_available=fallback_available,
-            suggested_tool=suggested_tool
+            suggested_tool=suggested_tool,
+            target_image_ids=target_image_ids
         )
     
     def check_spectral_availability(self, intent: Intent, metadata: Dict[str, Any]) -> bool:
@@ -167,6 +208,197 @@ class Orchestrator:
     def reset_context(self):
         """Reset analysis context for new image."""
         self.context = AnalysisContext()
+        self.session_images = {}
+    
+    # ==================== Multi-Image Session Management ====================
+    
+    def add_session_image(self, image_id: str, metadata: Dict[str, Any], image_data: Any = None):
+        """Add an image to the session."""
+        self.session_images[image_id] = {
+            "metadata": metadata,
+            "image_data": image_data,
+        }
+        # If this is the first image, set as active
+        if not self.context.current_image_metadata:
+            self.context.current_image_metadata = metadata
+            self.context.current_image_data = image_data
+            self.context.current_image_id = image_id
+    
+    def get_session_image_ids(self) -> List[str]:
+        """Get all image IDs in the session."""
+        return list(self.session_images.keys())
+    
+    def get_session_image_metadata(self, image_id: str) -> Optional[Dict[str, Any]]:
+        """Get metadata for a specific session image."""
+        if image_id in self.session_images:
+            return self.session_images[image_id]["metadata"]
+        return None
+    
+    def get_session_image_data(self, image_id: str) -> Any:
+        """Get image data for a specific session image."""
+        if image_id in self.session_images:
+            return self.session_images[image_id]["image_data"]
+        return None
+    
+    def set_active_image(self, image_id: str, metadata: Dict[str, Any] = None, image_data: Any = None):
+        """Set the active image for analysis."""
+        if image_id not in self.session_images:
+            if metadata is not None:
+                self.add_session_image(image_id, metadata, image_data)
+            else:
+                raise ValueError(f"Image {image_id} not in session")
+        else:
+            if metadata is not None:
+                self.session_images[image_id]["metadata"] = metadata
+            if image_data is not None:
+                self.session_images[image_id]["image_data"] = image_data
+        
+        self.context.current_image_id = image_id
+        self.context.current_image_metadata = self.session_images[image_id]["metadata"]
+        self.context.current_image_data = self.session_images[image_id]["image_data"]
+        self.context.spectral_profile = build_spectral_profile_from_metadata(
+            self.context.current_image_metadata
+        )
+    
+    def remove_session_image(self, image_id: str):
+        """Remove an image from the session."""
+        if image_id in self.session_images:
+            del self.session_images[image_id]
+        
+        # If we removed the active image, switch to another
+        if self.context.current_image_id == image_id:
+            if self.session_images:
+                # Switch to the first available image
+                new_id = next(iter(self.session_images))
+                self.set_active_image(new_id)
+            else:
+                self.context.current_image_id = None
+                self.context.current_image_metadata = {}
+                self.context.current_image_data = None
+                self.context.spectral_profile = None
+    
+    # ==================== Image Compatibility Checking ====================
+    
+    def check_image_compatibility(self, image_id_1: str, image_id_2: str) -> Dict[str, Any]:
+        """
+        Check if two images are compatible for comparison.
+        
+        Returns a dict with:
+        - compatible: bool
+        - issues: list of compatibility issues
+        - warnings: list of warnings (minor issues)
+        - common_analyses: list of analysis types both images support
+        - image_1: metadata summary of image 1
+        - image_2: metadata summary of image 2
+        """
+        # Get metadata for both images
+        meta1 = self.get_session_image_metadata(image_id_1)
+        meta2 = self.get_session_image_metadata(image_id_2)
+        
+        if not meta1:
+            return {
+                "compatible": False,
+                "issues": [f"Image {image_id_1} not found in session"],
+                "warnings": [],
+                "common_analyses": [],
+                "image_1": None,
+                "image_2": None
+            }
+        
+        if not meta2:
+            return {
+                "compatible": False,
+                "issues": [f"Image {image_id_2} not found in session"],
+                "warnings": [],
+                "common_analyses": [],
+                "image_1": None,
+                "image_2": None
+            }
+        
+        issues = []
+        warnings = []
+        
+        # Check CRS compatibility
+        crs1 = meta1.get("crs")
+        crs2 = meta2.get("crs")
+        if crs1 and crs2 and crs1 != crs2:
+            issues.append(f"CRS mismatch: {crs1} vs {crs2}")
+        
+        # Check dimensions
+        width1, height1 = meta1.get("width"), meta1.get("height")
+        width2, height2 = meta2.get("width"), meta2.get("height")
+        if width1 != width2 or height1 != height2:
+            warnings.append(f"Dimension mismatch: {width1}x{height1} vs {width2}x{height2}")
+        
+        # Check spatial resolution
+        res1 = meta1.get("resolution")
+        res2 = meta2.get("resolution")
+        if res1 and res2 and res1 != res2:
+            warnings.append(f"Resolution mismatch: {res1} vs {res2}")
+        
+        # Check geospatial alignment (bounds)
+        bounds1 = meta1.get("bounds")
+        bounds2 = meta2.get("bounds")
+        if bounds1 and bounds2 and bounds1 != bounds2:
+            warnings.append("Geospatial bounds differ - images may not align perfectly")
+        
+        # Check spectral band compatibility - find common analyses
+        profile1 = build_spectral_profile_from_metadata(meta1)
+        profile2 = build_spectral_profile_from_metadata(meta2)
+        
+        # Get available tools from registry
+        from tools import get_tool_registry
+        registry = get_tool_registry()
+        available_tools = registry.list_tools()
+        
+        common_analyses = []
+        for tool_info in available_tools:
+            tool_name = tool_info["name"]
+            required_roles = tool_info["required_roles"]
+            
+            can_run_1 = all(profile1.has_role(SpectralRole(r)) for r in required_roles)
+            can_run_2 = all(profile2.has_role(SpectralRole(r)) for r in required_roles)
+            
+            if can_run_1 and can_run_2:
+                common_analyses.append(tool_name)
+        
+        # If no common analyses, it's an issue
+        if not common_analyses:
+            issues.append("No common analysis types supported by both images")
+        
+        # Build image summaries
+        img1_summary = {
+            "id": image_id_1,
+            "file_name": meta1.get("file_name"),
+            "width": width1,
+            "height": height1,
+            "band_count": meta1.get("band_count"),
+            "crs": crs1,
+            "bounds": bounds1,
+            "resolution": res1,
+        }
+        
+        img2_summary = {
+            "id": image_id_2,
+            "file_name": meta2.get("file_name"),
+            "width": width2,
+            "height": height2,
+            "band_count": meta2.get("band_count"),
+            "crs": crs2,
+            "bounds": bounds2,
+            "resolution": res2,
+        }
+        
+        compatible = len(issues) == 0
+        
+        return {
+            "compatible": compatible,
+            "issues": issues,
+            "warnings": warnings,
+            "common_analyses": common_analyses,
+            "image_1": img1_summary,
+            "image_2": img2_summary,
+        }
     
     def get_context_summary(self) -> str:
         """Get a summary of current context for VLM."""
@@ -250,7 +482,8 @@ class Orchestrator:
                 "error": f"No analysis tool available for intent: {intent.type.value}"
             }
         
-        # Get the appropriate tool (legacy)
+        # Get the appropriate tool (legacy) - import locally to avoid circular import
+        from tools import NDVITool, NDWITool
         if tool_name == "ndvi":
             tool = NDVITool()
         elif tool_name == "ndwi":

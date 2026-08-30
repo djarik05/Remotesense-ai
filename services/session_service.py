@@ -133,10 +133,58 @@ class SessionService:
         return image_record, image_data, preview
     
     def get_session_image(self, session_id: str) -> Optional[Dict[str, Any]]:
-        """Get the current active image for a session."""
+        """Get the current active image for a session (latest by default)."""
         if not self.is_persistence_available():
             return None
         return self.db.get_latest_image_for_session(session_id)
+    
+    def get_session_images(self, session_id: str) -> List[Dict[str, Any]]:
+        """Get all images for a session."""
+        if not self.is_persistence_available():
+            return []
+        return self.db.get_images_by_session(session_id)
+    
+    def get_image(self, image_id: str) -> Optional[Dict[str, Any]]:
+        """Get a specific image by ID."""
+        if not self.is_persistence_available():
+            return None
+        return self.db.get_image(image_id)
+    
+    def set_active_image(self, session_id: str, image_id: str) -> bool:
+        """Set the active image for a session by updating its timestamp."""
+        if not self.is_persistence_available():
+            return False
+        try:
+            # Update the image's updated_at to make it the "latest"
+            from datetime import datetime
+            self.db.update_image(image_id, {"updated_at": datetime.utcnow().isoformat()})
+            return True
+        except Exception:
+            return False
+    
+    def delete_image(self, image_id: str) -> bool:
+        """Delete a specific image and its analysis results."""
+        if not self.is_persistence_available():
+            return False
+        try:
+            # Get image record first
+            image_record = self.db.get_image(image_id)
+            if not image_record:
+                return False
+            
+            # Delete from storage
+            try:
+                self.storage.delete_image(image_record["storage_path"])
+            except Exception:
+                pass
+            
+            # Delete analysis results for this image
+            self.analysis_service.delete_results_by_image(image_id)
+            
+            # Delete from database
+            return self.db.delete_image(image_id)
+        except Exception:
+            return False
     
     def load_image_from_storage(self, storage_path: str) -> Tuple[np.ndarray, np.ndarray]:
         """Download image from storage and return image_data and preview."""

@@ -1,23 +1,37 @@
 """NDWI (Normalized Difference Water Index) analysis tool for remote sensing."""
 from typing import Dict, Any, Optional, Tuple, List
 import numpy as np
-from tools.base_tool import BaseAnalysisTool, AnalysisTool
+import cv2
+from tools.base_tool import BaseAnalysisTool, AnalysisTool, register_analysis_tool, AnalysisCapability
 from core.analysis_result import AnalysisParameters, AnalysisStatistics
-from core.spectral_bands import SpectralRole
+from core.analysis_result import AnalysisType
+from core.spectral_bands import SpectralRole, DatasetSpectralProfile
+from visualization import normalize_for_display
 
 
 class NDWITool(BaseAnalysisTool):
     """Tool for calculating NDWI (Normalized Difference Water Index)."""
     
-    def __init__(self):
-        super().__init__(
-            name="ndwi",
-            analysis_type="ndwi",
-            required_roles=[SpectralRole.GREEN.value, SpectralRole.NIR.value]
-        )
-        self.green_band_aliases = {"green", "g", "band 2", "b2", "b02"}
-        self.nir_band_aliases = {"nir", "near infrared", "near-infrared", "n", "band 4", "b4", "b04"}
-        self.swir_band_aliases = {"swir", "shortwave infrared", "short-wave infrared", "band 5", "b5", "b05", "band 6", "b6", "b06"}
+    CAPABILITY = AnalysisCapability(
+        analysis_type=AnalysisType.NDWI,
+        index_name="NDWI",
+        formula="(Green - NIR) / (Green + NIR)  [McFeeters 1996]",
+        required_roles=[SpectralRole.GREEN, SpectralRole.NIR],
+        description="Normalized Difference Water Index for water body detection (McFeeters 1996)",
+        limitations=[
+            "Requires Green and NIR spectral bands",
+            "Can be confused by built-up areas and soil moisture",
+            "Less effective for turbid water detection",
+            "Vegetation can produce similar values to water"
+        ],
+        output_range=(-1.0, 1.0),
+        default_visualization_colormap=cv2.COLORMAP_BrBG if hasattr(cv2, 'COLORMAP_BrBG') else cv2.COLORMAP_JET,
+        classification_thresholds={
+            "water": (0.0, 1.0),
+            "moist_vegetation": (-0.2, 0.0),
+            "dry_soil_builtup": (-1.0, -0.2),
+        }
+    )
     
     def get_output_raster_key(self) -> str:
         return "ndwi_data"
@@ -25,23 +39,10 @@ class NDWITool(BaseAnalysisTool):
     def get_visualization_key(self) -> str:
         return "ndwi_visualization"
     
-    def create_visualization(self, result_array: np.ndarray) -> np.ndarray:
-        """Create RGB visualization from NDWI array using a colormap."""
-        import cv2
-        from visualization import normalize_for_display
-        
-        normalized = normalize_for_display(result_array)
-        # Use COLORMAP_JET as fallback (BrBG not available in all OpenCV versions)
-        try:
-            colored = cv2.applyColorMap(normalized, cv2.COLORMAP_BrBG)
-        except AttributeError:
-            colored = cv2.applyColorMap(normalized, cv2.COLORMAP_JET)
-        return cv2.cvtColor(colored, cv2.COLOR_BGR2RGB)
-    
     def compute(self, image_data: np.ndarray, band_mapping: Dict[str, int],
                 parameters: AnalysisParameters = None, spectral_profile: DatasetSpectralProfile = None) -> Tuple[np.ndarray, AnalysisStatistics]:
         """
-        Execute NDWI calculation on image data.
+        Execute NDWI/MNDWI calculation on image data.
         
         NDWI = (Green - NIR) / (Green + NIR)  [McFeeters 1996]
         MNDWI = (Green - SWIR) / (Green + SWIR)  [Xu 2006] - better for water detection
@@ -144,6 +145,9 @@ class NDWITool(BaseAnalysisTool):
                 bare_percentage=0.0,
             )
         
+        # Store index type in stats for reference
+        stats.custom_classification = {"index_type": index_type}
+        
         return ndwi, stats
     
     def get_fallback_message(self, metadata: Dict[str, Any]) -> str:
@@ -158,6 +162,10 @@ class NDWITool(BaseAnalysisTool):
         return (f"NDWI calculation requires Green and Near-Infrared (NIR) or SWIR spectral bands. "
                 f"Available bands: {', '.join(band_names) if band_names else 'Unknown'}. "
                 f"Cannot compute NDWI without appropriate multispectral data.")
+
+
+# Register the tool
+register_analysis_tool(NDWITool())
 
 
 # Backward compatibility alias

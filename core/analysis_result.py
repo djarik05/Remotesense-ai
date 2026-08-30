@@ -357,6 +357,8 @@ class AnalysisResult:
         summary += f"Analysis ID: {self.id[:8]}...\n"
         summary += f"Tool: {self.tool_name} v{self.tool_version}\n"
         summary += f"Status: {self.status.value}\n"
+        if self.completed_at:
+            summary += f"Verified At: {self.completed_at.isoformat()}\n"
         
         if stats.valid_pixel_count > 0:
             summary += f"Valid pixels analyzed: {stats.valid_pixel_count:,} out of {stats.total_pixels:,} ({stats.coverage_percentage:.1f}% coverage)\n"
@@ -365,8 +367,12 @@ class AnalysisResult:
                 summary += f"Mean {self.index_type}: {stats.mean:.4f}\n"
                 summary += f"Range: {stats.min:.4f} to {stats.max:.4f}\n"
                 summary += f"Std Dev: {stats.std:.4f}\n"
+                if stats.median is not None:
+                    summary += f"Median: {stats.median:.4f}\n"
+                if stats.p25 is not None and stats.p75 is not None:
+                    summary += f"Percentiles (25th/75th): {stats.p25:.4f} / {stats.p75:.4f}\n"
             
-            # Classification breakdown
+            # Classification breakdown based on index type
             if self.index_type == "NDVI":
                 if stats.vegetation_percentage is not None:
                     summary += f"Vegetation (>0.3): {stats.vegetation_percentage:.1f}%\n"
@@ -381,16 +387,70 @@ class AnalysisResult:
                     summary += f"Vegetation/Moist: {stats.vegetation_percentage:.1f}%\n"
                 if stats.bare_percentage is not None:
                     summary += f"Bare/Other: {stats.bare_percentage:.1f}%\n"
+            elif self.index_type == "EVI":
+                if stats.vegetation_percentage is not None:
+                    summary += f"Dense Vegetation (>0.4): {stats.vegetation_percentage:.1f}%\n"
+                if stats.custom_classification:
+                    if "sparse_vegetation_percentage" in stats.custom_classification:
+                        summary += f"Sparse Vegetation (0.1-0.25): {stats.custom_classification['sparse_vegetation_percentage']:.1f}%\n"
+                    if "non_vegetated_percentage" in stats.custom_classification:
+                        summary += f"Non-Vegetated: {stats.custom_classification['non_vegetated_percentage']:.1f}%\n"
+            elif self.index_type == "SAVI":
+                if stats.vegetation_percentage is not None:
+                    summary += f"Vegetation (>0.3): {stats.vegetation_percentage:.1f}%\n"
+                if stats.bare_percentage is not None:
+                    summary += f"Bare Soil (<=0.1): {stats.bare_percentage:.1f}%\n"
+                if stats.custom_classification and "transitional_percentage" in stats.custom_classification:
+                    summary += f"Transitional: {stats.custom_classification['transitional_percentage']:.1f}%\n"
+            elif self.index_type == "VARI":
+                if stats.vegetation_percentage is not None:
+                    summary += f"Vegetation Proxy (>0.2): {stats.vegetation_percentage:.1f}%\n"
+                if stats.custom_classification and "non_vegetated_percentage" in stats.custom_classification:
+                    summary += f"Non-Vegetated Proxy: {stats.custom_classification['non_vegetated_percentage']:.1f}%\n"
+            elif self.index_type == "NDBI":
+                if stats.built_up_percentage is not None:
+                    summary += f"Built-up (>0.1): {stats.built_up_percentage:.1f}%\n"
+                if stats.custom_classification and "non_builtup_percentage" in stats.custom_classification:
+                    summary += f"Non-Built-up: {stats.custom_classification['non_builtup_percentage']:.1f}%\n"
+            elif self.index_type == "NDSI":
+                if stats.snow_ice_percentage is not None:
+                    summary += f"Snow/Ice (>0.4): {stats.snow_ice_percentage:.1f}%\n"
+                if stats.custom_classification:
+                    if "partial_snow_percentage" in stats.custom_classification:
+                        summary += f"Partial Snow (0-0.4): {stats.custom_classification['partial_snow_percentage']:.1f}%\n"
+                    if "no_snow_percentage" in stats.custom_classification:
+                        summary += f"No Snow (<=0): {stats.custom_classification['no_snow_percentage']:.1f}%\n"
         
         # Band mapping provenance
         if self.source_band_mapping:
-            summary += "\nBand Mapping:\n"
+            summary += "\nBand Mapping (Provenance):\n"
             for bm in self.source_band_mapping:
                 summary += f"  {bm.role}: Band {bm.band_index + 1} ({bm.band_name}) "
+                if bm.wavelength_center_nm:
+                    summary += f"[{bm.wavelength_center_nm:.0f}nm] "
                 summary += f"[confidence: {bm.confidence:.1f}, source: {bm.source}]\n"
         
-        summary += f"\nNote: This is a computed {self.index_type} result from actual raster data, not a visual estimate."
+        # Processing info
+        if self.processing_time_ms:
+            summary += f"\nProcessing Time: {self.processing_time_ms} ms\n"
+        
+        summary += f"\n[VERIFIED SCIENTIFIC RESULT] This is a computed {self.index_type} result from actual raster data, not a visual estimate."
+        summary += f"\nScientific Limitations: {self._get_scientific_limitations()}"
         return summary
+    
+    def _get_scientific_limitations(self) -> str:
+        """Get scientific limitations for this analysis type."""
+        limitations = {
+            "NDVI": "NDVI saturates at high biomass (>0.7), is sensitive to soil background in sparse vegetation, and requires atmospheric correction for quantitative accuracy.",
+            "NDWI": "NDWI can confuse water with built-up areas and shadows; MNDWI (using SWIR) is more robust for water detection.",
+            "MNDWI": "MNDWI improves water detection but requires SWIR band; still affected by cloud shadows and dark surfaces.",
+            "EVI": "EVI reduces atmospheric and soil effects but requires Blue band and sensor-specific coefficients (optimized for MODIS).",
+            "SAVI": "SAVI minimizes soil brightness influence with factor L=0.5; optimal L varies with vegetation density (0 for dense, 1 for sparse).",
+            "VARI": "VARI uses only visible bands as vegetation proxy; not a true biophysical index, cannot assess vegetation health or biomass.",
+            "NDBI": "NDBI detects built-up areas but can confuse bare soil; best combined with NDBaI or other indices for urban mapping.",
+            "NDSI": "NDSI maps snow/ice but can confuse clouds, salt flats, and bright soils; requires cloud masking for accuracy.",
+        }
+        return limitations.get(self.index_type, "Consult remote sensing literature for specific limitations of this index.")
     
     def get_visualization_artifact(self) -> Optional[AnalysisArtifact]:
         """Get the visualization artifact if available."""

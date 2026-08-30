@@ -173,6 +173,16 @@ class AnalysisService:
         except Exception as e:
             self._handle_error("delete_results_by_session", e)
             return False
+    
+    def delete_results_by_image(self, image_id: str) -> bool:
+        """Delete all analysis results for a specific image."""
+        try:
+            client = self._get_client()
+            client.table("analysis_results").delete().eq("image_id", image_id).execute()
+            return True
+        except Exception as e:
+            self._handle_error("delete_results_by_image", e)
+            return False
 
 
 # Singleton instance

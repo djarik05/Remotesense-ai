@@ -7,6 +7,8 @@ from .overlays import (
     create_index_visualization,
     create_classification_visualization,
     blend_images,
+    create_geospatial_overlay,
+    create_comparison_visualization,
 )
 from .charts import (
     create_histogram,
@@ -26,6 +28,8 @@ __all__ = [
     "create_index_visualization",
     "create_classification_visualization",
     "blend_images",
+    "create_geospatial_overlay",
+    "create_comparison_visualization",
     "create_histogram",
     "create_pie_chart",
     "create_bar_chart",

@@ -816,6 +816,135 @@ class GraphMemoryService:
             entity_type=EntityType.MESSAGE,
             properties=node.properties
         )
+    
+    # ==================== Comparison Operations ====================
+    
+    def create_comparison(
+        self,
+        session_id: str,
+        result_id_1: str,
+        result_id_2: str,
+        comparison_data: Dict[str, Any],
+        comparison_id: str = None
+    ) -> GraphNode:
+        """
+        Create a comparison node linking two analysis results.
+        
+        Args:
+            session_id: Session ID
+            result_id_1: First result entity ID
+            result_id_2: Second result entity ID
+            comparison_data: Comparison statistics and metadata
+            comparison_id: Optional comparison ID
+            
+        Returns:
+            Created comparison GraphNode
+        """
+        if not self.is_available():
+            raise RuntimeError("Graph Memory persistence not configured")
+        
+        # Create comparison node
+        comparison_node = GraphNode(
+            node_type=GraphNodeType.COMPARISON,
+            entity_id=comparison_id or str(uuid.uuid4()),
+            entity_type="analysis_comparisons",  # Virtual entity type
+            properties={
+                "result_id_1": result_id_1,
+                "result_id_2": result_id_2,
+                "comparison_type": comparison_data.get("analysis_type", "unknown"),
+                "statistics_comparison": comparison_data.get("statistics_comparison", {}),
+                "compatibility": comparison_data.get("compatibility", {}),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+            session_id=session_id
+        )
+        
+        # Persist comparison node
+        created_comparison = self.create_node_from_graph(session_id, comparison_node)
+        
+        # Get result nodes
+        graph = self.get_graph_for_session(session_id)
+        result_node_1 = None
+        result_node_2 = None
+        
+        for node in graph.nodes:
+            if node.entity_type == EntityType.RESULT and node.entity_id == result_id_1:
+                result_node_1 = node
+            elif node.entity_type == EntityType.RESULT and node.entity_id == result_id_2:
+                result_node_2 = node
+        
+        # Create edges: Comparison -> Result (COMPARISON_OF)
+        if result_node_1:
+            self.create_edge_from_graph(
+                session_id, created_comparison.id, result_node_1.id, 
+                GraphEdgeType.COMPARISON_OF
+            )
+            # Also create symmetric edge: Result COMPARED_WITH Result
+            self.create_edge_from_graph(
+                session_id, result_node_1.id, result_node_2.id,
+                GraphEdgeType.COMPARED_WITH, 
+                properties={"comparison_id": created_comparison.id}
+            )
+        
+        if result_node_2:
+            self.create_edge_from_graph(
+                session_id, created_comparison.id, result_node_2.id,
+                GraphEdgeType.COMPARISON_OF
+            )
+        
+        return created_comparison
+    
+    def get_comparisons_for_session(self, session_id: str) -> List[GraphNode]:
+        """Get all comparison nodes for a session."""
+        if not self.is_available():
+            return []
+        
+        graph = self.get_graph_for_session(session_id)
+        return [n for n in graph.nodes if n.node_type == GraphNodeType.COMPARISON]
+    
+    def get_comparison_details(self, session_id: str, comparison_id: str) -> Optional[Dict[str, Any]]:
+        """Get detailed comparison information including linked results."""
+        if not self.is_available():
+            return None
+        
+        graph = self.get_graph_for_session(session_id)
+        comparison_node = graph.get_node(comparison_id)
+        
+        if not comparison_node or comparison_node.node_type != GraphNodeType.COMPARISON:
+            return None
+        
+        # Get linked results via COMPARISON_OF edges
+        results = []
+        for edge in graph.get_edges_from(comparison_id):
+            if edge.edge_type == GraphEdgeType.COMPARISON_OF:
+                target = graph.get_node(edge.target_node_id)
+                if target:
+                    results.append(target)
+        
+        return {
+            "comparison": comparison_node.to_dict(),
+            "results": [r.to_dict() for r in results],
+        }
+    
+    def find_comparisons_for_result(self, session_id: str, result_id: str) -> List[GraphNode]:
+        """Find all comparisons involving a specific result."""
+        if not self.is_available():
+            return []
+        
+        graph = self.get_graph_for_session(session_id)
+        comparisons = []
+        
+        # Find COMPARED_WITH edges from this result
+        for edge in graph.get_edges_from(result_id):
+            if edge.edge_type == GraphEdgeType.COMPARED_WITH:
+                # Find the comparison node that links them
+                for comp_edge in graph.get_edges_to(edge.target_node_id):
+                    if comp_edge.edge_type == GraphEdgeType.COMPARISON_OF:
+                        comp_node = graph.get_node(comp_edge.source_node_id)
+                        if comp_node and comp_node.node_type == GraphNodeType.COMPARISON:
+                            comparisons.append(comp_node)
+        
+        return comparisons
 
 
 # Singleton instance
