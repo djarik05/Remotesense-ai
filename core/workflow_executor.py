@@ -11,7 +11,7 @@ from core.nl_intent import (
     AnalyticalWorkflow, WorkflowStep, WorkflowStepType, WorkflowStatus,
     WorkflowExecutionResult, RequestType, AnalysisCapability
 )
-from core.analysis_result import AnalysisResult, AnalysisStatus, AnalysisType
+from core.analysis_result import AnalysisResult, AnalysisStatus, AnalysisType, AnalysisParameters
 from core.spectral_bands import DatasetSpectralProfile
 
 if False:  # TYPE_CHECKING
@@ -85,17 +85,32 @@ class WorkflowExecutor:
                 
                 try:
                     result = executor(step, context)
-                    workflow.mark_step_completed(step, result)
-                    step_results.append({
-                        "step_type": step.step_type.value,
-                        "description": step.description,
-                        "status": "completed",
-                        "result": result
-                    })
                     
-                    # Collect scientific results
-                    if step.step_type == WorkflowStepType.EXECUTE_ANALYSIS and result.get("success"):
-                        scientific_results.append(result)
+                    # Check if step execution was successful
+                    if result.get("success", False):
+                        workflow.mark_step_completed(step, result)
+                        step_results.append({
+                            "step_type": step.step_type.value,
+                            "description": step.description,
+                            "status": "completed",
+                            "result": result
+                        })
+                        
+                        # Collect scientific results
+                        if step.step_type == WorkflowStepType.EXECUTE_ANALYSIS and result.get("success"):
+                            scientific_results.append(result)
+                    else:
+                        # Step execution returned failure
+                        error_msg = result.get("error", "Step execution failed")
+                        logger.error(f"Step {step.step_type.value} failed: {error_msg}")
+                        workflow.mark_step_failed(step, error_msg)
+                        step_results.append({
+                            "step_type": step.step_type.value,
+                            "description": step.description,
+                            "status": "failed",
+                            "error": error_msg,
+                            "result": result
+                        })
                     
                 except Exception as e:
                     logger.error(f"Step {step.step_type.value} failed: {e}")
@@ -111,6 +126,12 @@ class WorkflowExecutor:
             success = not workflow.has_failed_steps()
             workflow.status = WorkflowStatus.COMPLETED if success else WorkflowStatus.FAILED
             workflow.completed_at = datetime.now(timezone.utc)
+            
+            # Set error message if workflow failed
+            if not success:
+                failed_steps = [s for s in workflow.steps if s.status == WorkflowStatus.FAILED]
+                if failed_steps:
+                    workflow.error = failed_steps[0].error or "Workflow failed"
             
             # Build final result
             if success and scientific_results:
@@ -177,7 +198,7 @@ class WorkflowExecutor:
         
         # Validate bands
         validation = tool.validate_bands(
-            self.orchestrator.get_spectral_profile(context.current_metadata),
+            spectral_profile,
             min_confidence=0.5
         )
         
@@ -191,52 +212,75 @@ class WorkflowExecutor:
     def _execute_retrieve_history(self, step: WorkflowStep, context: StepExecutionContext) -> Dict[str, Any]:
         """Retrieve historical analysis results from Graph Memory."""
         capability_name = step.parameters.get("capability")
-        if not capability_name:
-            return {"success": False, "error": "No capability specified for history retrieval"}
+        target_ids = step.parameters.get("target_image_ids", [])
         
         try:
             graph_service = self._get_graph_memory_service(context)
             if not graph_service.is_available():
                 return {"success": False, "error": "Graph Memory not available"}
             
-            # Find analyses of the specified type
-            analyses = graph_service.find_analyses_by_type(context.session_id, capability_name)
+            # If capability specified, find analyses by type
+            if capability_name:
+                analyses = graph_service.find_analyses_by_type(context.session_id, capability_name)
+                
+                if not analyses:
+                    return {"success": True, "found": False, "message": f"No previous {capability_name} analyses found"}
+                
+                # Get the most recent completed analysis
+                completed_analyses = [a for a in analyses if a.properties.get("status") == "completed"]
+                if not completed_analyses:
+                    return {"success": True, "found": False, "message": f"No completed {capability_name} analyses found"}
+                
+                # Get the latest one
+                latest = max(completed_analyses, key=lambda a: a.created_at or datetime.min)
+                
+                # Get the result node
+                graph = graph_service.get_graph_for_session(context.session_id)
+                result_node = None
+                for edge in graph.get_edges_from(latest.id):
+                    if edge.edge_type.value == "generated":
+                        target = graph.get_node(edge.target_node_id)
+                        if target and target.node_type.value == "result":
+                            result_node = target
+                            break
+                
+                return {
+                    "success": True,
+                    "found": True,
+                    "analysis": latest.to_dict(),
+                    "result": result_node.to_dict() if result_node else None
+                }
             
-            if not analyses:
-                return {"success": True, "found": False, "message": f"No previous {capability_name} analyses found"}
+            # If target_image_ids provided, retrieve history for those specific images
+            elif target_ids:
+                all_histories = {}
+                for img_id in target_ids:
+                    history = graph_service.get_analysis_history(context.session_id, img_id)
+                    all_histories[img_id] = history
+                
+                return {
+                    "success": True,
+                    "found": len(all_histories) > 0,
+                    "histories": all_histories
+                }
             
-            # Get the most recent completed analysis
-            completed_analyses = [a for a in analyses if a.properties.get("status") == "completed"]
-            if not completed_analyses:
-                return {"success": True, "found": False, "message": f"No completed {capability_name} analyses found"}
-            
-            # Get the latest one
-            latest = max(completed_analyses, key=lambda a: a.created_at or datetime.min)
-            
-            # Get the result node
-            graph = graph_service.get_graph_for_session(context.session_id)
-            result_node = None
-            for edge in graph.get_edges_from(latest.id):
-                if edge.edge_type.value == "generated":
-                    target = graph.get_node(edge.target_node_id)
-                    if target and target.node_type.value == "result":
-                        result_node = target
-                        break
-            
-            return {
-                "success": True,
-                "found": True,
-                "analysis": latest.to_dict(),
-                "result": result_node.to_dict() if result_node else None
-            }
+            else:
+                return {"success": False, "error": "No capability or target_image_ids specified for history retrieval"}
+                
         except Exception as e:
             return {"success": False, "error": f"History retrieval failed: {str(e)}"}
     
     def _execute_check_compatibility(self, step: WorkflowStep, context: StepExecutionContext) -> Dict[str, Any]:
         """Check if two images are compatible for comparison."""
         target_ids = step.parameters.get("target_image_ids", [])
+        
+        # If no target_ids provided, use first two from session_images
         if len(target_ids) < 2:
-            return {"success": False, "error": "Need at least 2 image IDs for compatibility check"}
+            session_image_ids = list(context.session_images.keys())
+            if len(session_image_ids) >= 2:
+                target_ids = session_image_ids[:2]
+            else:
+                return {"success": False, "error": "Need at least 2 image IDs for compatibility check"}
         
         image_id_1, image_id_2 = target_ids[0], target_ids[1]
         compatibility = self.orchestrator.check_image_compatibility(image_id_1, image_id_2)
@@ -265,74 +309,278 @@ class WorkflowExecutor:
         if not tool:
             return {"success": False, "error": f"Tool not registered for capability: {capability.value}"}
         
-        # Build spectral profile
-        spectral_profile = self.orchestrator.get_spectral_profile(context.current_metadata)
-        
-        # Execute tool
-        try:
-            result_dict, computed_band_mapping = tool.execute(
-                image_data=context.current_image_data,
-                metadata=context.current_metadata,
-                spectral_profile=spectral_profile,
-                parameters=AnalysisParameters()  # Default parameters
-            )
-            
-            # Persist result if session service is available
+        # Check if we should execute on multiple images (for comparison)
+        target_ids = step.parameters.get("target_image_ids", [])
+        if target_ids:
+            # Execute on each target image
+            results = []
             session_service = self._get_session_service(context)
-            if session_service and session_service.is_available() and context.session_id and context.current_image_id:
-                # Persist the analysis result
-                analysis_type = getattr(AnalysisType, capability_name.upper(), AnalysisType.CUSTOM)
-                result = session_service.execute_and_persist_analysis(
-                    session_id=context.session_id,
-                    image_id=context.current_image_id,
+            
+            for img_id in target_ids:
+                img_data = context.session_images.get(img_id, {}).get("image_data")
+                img_meta = context.session_images.get(img_id, {}).get("metadata")
+                
+                if not img_data or not img_meta:
+                    results.append({"image_id": img_id, "success": False, "error": "Image data or metadata not found"})
+                    continue
+                
+                # Build spectral profile for this image
+                spectral_profile = self.orchestrator.get_spectral_profile(img_meta)
+                
+                try:
+                    result_dict, computed_band_mapping = tool.execute(
+                        image_data=img_data,
+                        metadata=img_meta,
+                        spectral_profile=spectral_profile,
+                        parameters=AnalysisParameters()
+                    )
+                    
+                    # Persist result if session service is available
+                    if session_service and session_service.is_available() and context.session_id:
+                        analysis_type = getattr(AnalysisType, capability_name.upper(), AnalysisType.CUSTOM)
+                        result = session_service.execute_and_persist_analysis(
+                            session_id=context.session_id,
+                            image_id=img_id,
+                            image_data=img_data,
+                            metadata=img_meta,
+                            analysis_type=analysis_type,
+                            tool_name=capability.value,
+                            tool_execute_fn=lambda img, meta, params: tool.execute(img, meta, spectral_profile, params),
+                            parameters=AnalysisParameters()
+                        )
+                    
+                    results.append({
+                        "image_id": img_id,
+                        "success": True,
+                        "result": result_dict,
+                        "band_mapping": computed_band_mapping
+                    })
+                    
+                except Exception as e:
+                    logger.error(f"Analysis execution failed for image {img_id}: {e}")
+                    results.append({"image_id": img_id, "success": False, "error": str(e)})
+            
+            # Check if any succeeded
+            success_count = sum(1 for r in results if r.get("success"))
+            if success_count > 0:
+                return {
+                    "success": True,
+                    "results": results,
+                    "capability": capability.value,
+                    "executed_count": success_count
+                }
+            else:
+                return {"success": False, "error": "All image analyses failed", "results": results}
+        
+        # Single image execution (current image)
+        else:
+            # Build spectral profile
+            spectral_profile = self.orchestrator.get_spectral_profile(context.current_metadata)
+            
+            # Execute tool
+            try:
+                result_dict, computed_band_mapping = tool.execute(
                     image_data=context.current_image_data,
                     metadata=context.current_metadata,
-                    analysis_type=analysis_type,
-                    tool_name=capability.value,
-                    tool_execute_fn=lambda img, meta, params: tool.execute(img, meta, spectral_profile, params),
-                    parameters=AnalysisParameters()
+                    spectral_profile=spectral_profile,
+                    parameters=AnalysisParameters()  # Default parameters
                 )
                 
-                # Update context with analysis result
-                self.orchestrator.update_context(analysis_result=analysis_result)
-            
-            return {
-                "success": True,
-                "result": result_dict,
-                "band_mapping": computed_band_mapping,
-                "capability": capability.value
-            }
-        except Exception as e:
-            logger.error(f"Analysis execution failed: {e}")
-            return {"success": False, "error": f"Analysis failed: {str(e)}"}
+                # Persist result if session service is available
+                session_service = self._get_session_service(context)
+                if session_service and session_service.is_available() and context.session_id and context.current_image_id:
+                    # Persist the analysis result
+                    analysis_type = getattr(AnalysisType, capability_name.upper(), AnalysisType.CUSTOM)
+                    result = session_service.execute_and_persist_analysis(
+                        session_id=context.session_id,
+                        image_id=context.current_image_id,
+                        image_data=context.current_image_data,
+                        metadata=context.current_metadata,
+                        analysis_type=analysis_type,
+                        tool_name=capability.value,
+                        tool_execute_fn=lambda img, meta, params: tool.execute(img, meta, spectral_profile, params),
+                        parameters=AnalysisParameters()
+                    )
+                    
+                    # Update context with analysis result
+                    self.orchestrator.update_context(analysis_result=result)
+                
+                return {
+                    "success": True,
+                    "result": result_dict,
+                    "band_mapping": computed_band_mapping,
+                    "capability": capability.value
+                }
+            except Exception as e:
+                logger.error(f"Analysis execution failed: {e}")
+                return {"success": False, "error": f"Analysis failed: {str(e)}"}
     
     def _execute_compare_results(self, step: WorkflowStep, context: StepExecutionContext) -> Dict[str, Any]:
-        """Compare two analysis results."""
+        """Compare two analysis results by retrieving them and computing differences."""
         target_ids = step.parameters.get("target_image_ids", [])
         if len(target_ids) < 2:
             return {"success": False, "error": "Need at least 2 image IDs for comparison"}
         
+        analysis_type = step.parameters.get("analysis_type", "unknown")
+        image_id_1, image_id_2 = target_ids[0], target_ids[1]
+        
         try:
-            # Retrieve analysis results for both images
+            # Get analysis results for both images from Graph Memory
             graph_service = self._get_graph_memory_service(context)
+            if not graph_service.is_available():
+                return {"success": False, "error": "Graph Memory not available"}
             
-            # Get latest analysis results for both images
-            # (This would use the MCP analysis_retrieve tool in practice)
-            # For now, return a structured comparison result
+            # Find analyses for both images
+            analyses_1 = graph_service.find_related_analyses(context.session_id, image_id_1)
+            analyses_2 = graph_service.find_related_analyses(context.session_id, image_id_2)
             
-            # This is a placeholder - in practice, this would use the orchestrator's compare_analysis_results
-            return {
+            # Filter by analysis type
+            target_type = analysis_type if analysis_type != "unknown" else step.parameters.get("capability", "")
+            analyses_1 = [a for a in analyses_1 if a.properties.get("analysis_type") == target_type]
+            analyses_2 = [a for a in analyses_2 if a.properties.get("analysis_type") == target_type]
+            
+            if not analyses_1 or not analyses_2:
+                return {
+                    "success": False, 
+                    "error": f"No {target_type} analyses found for one or both images",
+                    "image_1_analyses": len(analyses_1),
+                    "image_2_analyses": len(analyses_2)
+                }
+            
+            # Get the latest completed analysis for each image
+            completed_1 = [a for a in analyses_1 if a.properties.get("status") == "completed"]
+            completed_2 = [a for a in analyses_2 if a.properties.get("status") == "completed"]
+            
+            if not completed_1 or not completed_2:
+                return {"success": False, "error": "No completed analyses found for comparison"}
+            
+            latest_1 = max(completed_1, key=lambda a: a.created_at or datetime.min)
+            latest_2 = max(completed_2, key=lambda a: a.created_at or datetime.min)
+            
+            # Get result nodes for both analyses
+            graph = graph_service.get_graph_for_session(context.session_id)
+            result_node_1 = None
+            result_node_2 = None
+            
+            for edge in graph.get_edges_from(latest_1.id):
+                if edge.edge_type.value == "generated":
+                    target = graph.get_node(edge.target_node_id)
+                    if target and target.node_type.value == "result":
+                        result_node_1 = target
+                        break
+            
+            for edge in graph.get_edges_from(latest_2.id):
+                if edge.edge_type.value == "generated":
+                    target = graph.get_node(edge.target_node_id)
+                    if target and target.node_type.value == "result":
+                        result_node_2 = target
+                        break
+            
+            if not result_node_1 or not result_node_2:
+                return {"success": False, "error": "Could not find result nodes for both analyses"}
+            
+            # Extract statistics for comparison
+            stats_1 = result_node_1.properties.get("statistics", {})
+            stats_2 = result_node_2.properties.get("statistics", {})
+            
+            # Compute statistics comparison
+            stats_comparison = self._compute_statistics_comparison(stats_1, stats_2)
+            
+            # Extract band mapping for provenance
+            band_mapping_1 = result_node_1.properties.get("source_band_mapping", [])
+            band_mapping_2 = result_node_2.properties.get("source_band_mapping", [])
+            
+            # Build image metadata summaries
+            meta_1 = context.session_images.get(image_id_1, {}).get("metadata", {})
+            meta_2 = context.session_images.get(image_id_2, {}).get("metadata", {})
+            
+            comparison_result = {
                 "success": True,
                 "comparison": {
-                    "analysis_type": step.parameters.get("analysis_type", "unknown"),
-                    "image_1": {"id": target_ids[0]},
-                    "image_2": {"id": target_ids[1]},
-                    "statistics_comparison": {},
-                    "band_mapping": {"image_1": [], "image_2": []}
+                    "analysis_type": target_type,
+                    "analysis_id_1": latest_1.id,
+                    "analysis_id_2": latest_2.id,
+                    "result_id_1": result_node_1.id,
+                    "result_id_2": result_node_2.id,
+                    "image_1": {
+                        "id": image_id_1,
+                        "name": meta_1.get("file_name", image_id_1[:8]),
+                        "analysis_id": latest_1.id[:8]
+                    },
+                    "image_2": {
+                        "id": image_id_2,
+                        "name": meta_2.get("file_name", image_id_2[:8]),
+                        "analysis_id": latest_2.id[:8]
+                    },
+                    "statistics_comparison": stats_comparison,
+                    "band_mapping": {
+                        "image_1": band_mapping_1,
+                        "image_2": band_mapping_2
+                    },
+                    "compatibility": context.orchestrator.check_image_compatibility(image_id_1, image_id_2) if hasattr(context.orchestrator, 'check_image_compatibility') else {}
                 }
             }
+            
+            # Persist comparison to Graph Memory if session service available
+            if context.session_id and context.graph_memory_service.is_available():
+                try:
+                    comparison_node = context.graph_memory_service.create_comparison(
+                        session_id=context.session_id,
+                        result_id_1=result_node_1.entity_id,
+                        result_id_2=result_node_2.entity_id,
+                        comparison_data={
+                            "analysis_type": target_type,
+                            "statistics_comparison": stats_comparison,
+                            "compatibility": comparison_result["comparison"]["compatibility"],
+                            "band_mapping": {"image_1": band_mapping_1, "image_2": band_mapping_2}
+                        }
+                    )
+                    comparison_result["comparison"]["comparison_node_id"] = comparison_node.id
+                except Exception as e:
+                    logger.warning(f"Could not persist comparison to Graph Memory: {e}")
+            
+            return comparison_result
+            
         except Exception as e:
+            logger.error(f"Comparison failed: {e}")
             return {"success": False, "error": f"Comparison failed: {str(e)}"}
+
+    def _compute_statistics_comparison(self, stats_1: Dict[str, Any], stats_2: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute differences between two statistics dictionaries."""
+        comparison = {}
+        
+        # Compare numeric statistics
+        numeric_keys = ["mean", "min", "max", "median", "std", "p25", "p75"]
+        for key in numeric_keys:
+            val_1 = stats_1.get(key)
+            val_2 = stats_2.get(key)
+            if val_1 is not None and val_2 is not None:
+                diff = val_2 - val_1
+                pct_change = (diff / abs(val_1) * 100) if val_1 != 0 else None
+                comparison[key] = {
+                    "image_1": val_1,
+                    "image_2": val_2,
+                    "difference": diff,
+                    "percent_change": pct_change
+                }
+        
+        # Compare classification percentages
+        classification_keys = [
+            "vegetation_percentage", "water_percentage", "bare_percentage",
+            "built_up_percentage", "snow_ice_percentage"
+        ]
+        for key in classification_keys:
+            val_1 = stats_1.get(key)
+            val_2 = stats_2.get(key)
+            if val_1 is not None and val_2 is not None:
+                diff = val_2 - val_1
+                comparison[key] = {
+                    "image_1": val_1,
+                    "image_2": val_2,
+                    "difference": diff
+                }
+        
+        return comparison
     
     def _execute_generate_visualization(self, step: WorkflowStep, context: StepExecutionContext) -> Dict[str, Any]:
         """Generate visualization for the latest analysis result."""

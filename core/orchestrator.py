@@ -6,6 +6,8 @@ import json
 
 if TYPE_CHECKING:
     from tools import NDVITool, NDWITool
+    from services.session_service import SessionService
+    from services.graph_memory_service import GraphMemoryService
 
 from core.spectral_bands import (
     DatasetSpectralProfile, 
@@ -16,10 +18,20 @@ from core.spectral_bands import (
 from core.analysis_result import AnalysisResult, AnalysisStatus, AnalysisType
 from services.mcp_tools import get_mcp_server
 from services.mcp_server import MCPToolCategory
+from core.nl_intent import (
+    StructuredAnalyticalRequest, WorkflowExecutionResult, WorkflowStatus,
+    AnalysisPlanner, RequestType, AnalysisCapability
+)
 
-from services.session_service import get_session_service
-from services.graph_memory_service import get_graph_memory_service
-from core.nl_intent import StructuredAnalyticalRequest, WorkflowExecutionResult, WorkflowStatus
+
+def _get_session_service():
+    from services.session_service import get_session_service
+    return get_session_service()
+
+
+def _get_graph_memory_service():
+    from services.graph_memory_service import get_graph_memory_service
+    return get_graph_memory_service()
 
 
 class IntentType(Enum):
@@ -60,6 +72,10 @@ class Orchestrator:
     def __init__(self):
         self.context = AnalysisContext()
         self.session_images: Dict[str, Dict[str, Any]] = {}  # image_id -> {metadata, image_data}
+        
+        # Phase 6: Analysis Planner for structured analytical requests
+        self.analysis_planner = AnalysisPlanner(orchestrator=self)
+        
         self.intent_keywords = {
             IntentType.VEGETATION: [
                 "vegetation", "plant", "green", "ndvi", "vari", "evi", "vegetation index",
@@ -780,6 +796,80 @@ class Orchestrator:
             result["tool_message"] = self.get_tool_message(intent, metadata)
         
         return result
+
+    # ==================== Phase 6: Analysis Planning ====================
+    
+    def parse_analytical_request(
+        self, 
+        query: str,
+        session_id: str = None,
+        user_id: str = None
+    ) -> StructuredAnalyticalRequest:
+        """
+        Parse a natural language query into a StructuredAnalyticalRequest.
+        
+        This is the Phase 6 entry point that converts natural language into
+        a structured request with resolved image references, identified capabilities,
+        and execution requirements.
+        
+        Args:
+            query: Natural language query from user
+            session_id: Current session ID for context
+            user_id: Current user ID for authorization
+            
+        Returns:
+            StructuredAnalyticalRequest with parsed intent and execution plan
+        """
+        current_image_id = getattr(self.context, 'current_image_id', None)
+        
+        return self.analysis_planner.parse_natural_language_request(
+            query=query,
+            session_id=session_id,
+            user_id=user_id,
+            current_image_id=current_image_id,
+            session_images=self.session_images
+        )
+    
+    def create_workflow_from_request(
+        self, 
+        request: StructuredAnalyticalRequest
+    ) -> 'AnalyticalWorkflow':
+        """
+        Convert a StructuredAnalyticalRequest into an executable AnalyticalWorkflow.
+        
+        Args:
+            request: Parsed analytical request
+            
+        Returns:
+            AnalyticalWorkflow ready for execution by WorkflowExecutor
+        """
+        return request.to_workflow()
+    
+    def create_comparison_workflow(
+        self,
+        image_id_1: str,
+        image_id_2: str,
+        capability: AnalysisCapability,
+        session_id: str = None
+    ) -> 'AnalyticalWorkflow':
+        """
+        Create a specialized comparison workflow for two images.
+        
+        Args:
+            image_id_1: First image ID
+            image_id_2: Second image ID
+            capability: Analysis capability to compare (e.g., NDVI, NDWI)
+            session_id: Session ID for context
+            
+        Returns:
+            AnalyticalWorkflow configured for comparison
+        """
+        return self.analysis_planner.create_comparison_workflow(
+            image_id_1=image_id_1,
+            image_id_2=image_id_2,
+            capability=capability,
+            session_id=session_id
+        )
 
 
 orchestrator = Orchestrator()

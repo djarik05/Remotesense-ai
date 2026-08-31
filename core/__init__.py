@@ -20,6 +20,19 @@ from .graph_memory import (
     EntityType,
     get_inverse_edge_type,
 )
+from .nl_intent import (
+    RequestType,
+    AnalysisCapability,
+    WorkflowStepType,
+    WorkflowStatus,
+    WorkflowStep,
+    AnalyticalWorkflow,
+    StructuredAnalyticalRequest,
+    WorkflowExecutionResult,
+    TemporalReference,
+    ResolvedImageReference,
+    AnalysisPlanner,
+)
 
 __all__ = [
     "MetadataParser",
@@ -45,4 +58,15 @@ __all__ = [
     "GraphEdgeType",
     "EntityType",
     "get_inverse_edge_type",
+    "RequestType",
+    "AnalysisCapability",
+    "WorkflowStepType",
+    "WorkflowStatus",
+    "WorkflowStep",
+    "AnalyticalWorkflow",
+    "StructuredAnalyticalRequest",
+    "WorkflowExecutionResult",
+    "TemporalReference",
+    "ResolvedImageReference",
+    "AnalysisPlanner",
 ]

@@ -9,6 +9,7 @@ import cv2
 import json
 
 from core import MetadataParser, Orchestrator, create_vlm_engine, DatasetSpectralProfile
+from core.nl_intent import AnalysisCapability, RequestType, AnalysisPlanner
 from config import config
 from services import get_session_service, is_supabase_configured, is_supabase_admin_configured
 from visualization import (
@@ -18,6 +19,7 @@ from visualization import (
 from tools import NDVITool, NDWITool, get_tool_registry
 from core.analysis_result import AnalysisType, AnalysisParameters, AnalysisStatus
 from core.spectral_bands import SpectralRole
+from core.workflow_executor import WorkflowExecutor, StepExecutionContext
 
 
 st.set_page_config(
@@ -354,7 +356,7 @@ def render_image_viewer():
     
     # Show comparison view if we have comparison data
     if st.session_state.view_mode == "comparison" and st.session_state.get("comparison_visualization"):
-        st.image(st.session_state.comparison_visualization, use_column_width=True, caption="Comparison Visualization")
+        st.image(st.session_state.comparison_visualization, use_container_width=True, caption="Comparison Visualization")
         return
     
     if st.session_state.view_mode == "overlay" and st.session_state.analysis_layer is not None:
@@ -364,18 +366,18 @@ def render_image_viewer():
         )
     
     if st.session_state.view_mode == "original":
-        st.image(st.session_state.image_preview, use_column_width=True, caption="Original Image")
+        st.image(st.session_state.image_preview, use_container_width=True, caption="Original Image")
     
     elif st.session_state.view_mode == "overlay" and st.session_state.analysis_layer is not None:
         blended = blend_images(st.session_state.image_preview, st.session_state.analysis_layer, st.session_state.opacity)
-        st.image(blended, use_column_width=True, caption=f"Analysis Overlay (α={st.session_state.opacity:.2f})")
+        st.image(blended, use_container_width=True, caption=f"Analysis Overlay (α={st.session_state.opacity:.2f})")
     
     elif st.session_state.view_mode == "mask" and st.session_state.analysis_layer is not None:
-        st.image(st.session_state.analysis_layer, use_column_width=True, caption="Analysis Mask")
+        st.image(st.session_state.analysis_layer, use_container_width=True, caption="Analysis Mask")
     
     elif st.session_state.view_mode == "sidebyside" and st.session_state.analysis_layer is not None:
         sidebyside = create_side_by_side(st.session_state.image_preview, st.session_state.analysis_layer)
-        st.image(sidebyside, use_column_width=True, caption="Side-by-Side Comparison")
+        st.image(sidebyside, use_container_width=True, caption="Side-by-Side Comparison")
     
     elif st.session_state.view_mode == "geospatial" and st.session_state.analysis_layer is not None:
         # Geospatial overlay with coordinate info
@@ -395,13 +397,13 @@ def render_image_viewer():
                         bounds=tuple(bounds_vals),
                         crs=crs
                     )
-                    st.image(geo_overlay, use_column_width=True, caption="Geospatial Overlay")
+                    st.image(geo_overlay, use_container_width=True, caption="Geospatial Overlay")
                 else:
-                    st.image(st.session_state.analysis_layer, use_column_width=True, caption="Analysis (bounds format unrecognized)")
+                    st.image(st.session_state.analysis_layer, use_container_width=True, caption="Analysis (bounds format unrecognized)")
             except Exception:
-                st.image(st.session_state.analysis_layer, use_column_width=True, caption="Analysis (geospatial info unavailable)")
+                st.image(st.session_state.analysis_layer, use_container_width=True, caption="Analysis (geospatial info unavailable)")
         else:
-            st.image(st.session_state.analysis_layer, use_column_width=True, caption="Analysis (no geospatial bounds)")
+            st.image(st.session_state.analysis_layer, use_container_width=True, caption="Analysis (no geospatial bounds)")
     
     elif st.session_state.analysis_layer is None and st.session_state.view_mode != "original":
         st.info("Run an analysis first to generate visualization layer")
@@ -425,7 +427,7 @@ def render_chat_interface():
     else:
         st.caption("⚠️ Persistence: Not configured (in-memory only)")
     
-    if not st.session_state.current_image:
+    if st.session_state.current_image is None:
         st.info("📤 Upload an image to start chatting with the AI assistant")
         return
     
@@ -463,6 +465,147 @@ def render_chat_interface():
         process_chat_response()
 
 
+def format_workflow_response(request, workflow_result):
+    """Format a workflow execution result into a user-friendly response."""
+    if not workflow_result.success:
+        return f"❌ Analysis workflow failed: {workflow_result.error}"
+    
+    scientific_results = workflow_result.scientific_results
+    if not scientific_results:
+        return "✅ Workflow completed but no scientific results produced."
+    
+    # Use the last scientific result as primary
+    result = scientific_results[-1]
+    capability = result.get("capability", "analysis")
+    stats = result.get("statistics", {})
+    comparison = workflow_result.final_result.get("comparison")
+    
+    response = f"## {capability.upper()} Analysis Completed\n\n"
+    
+    if stats:
+        response += "**Statistics:**\n"
+        if stats.get("mean") is not None:
+            response += f"• Mean: {stats['mean']:.4f}\n"
+        if stats.get("min") is not None and stats.get("max") is not None:
+            response += f"• Range: {stats['min']:.4f} – {stats['max']:.4f}\n"
+        if stats.get("std") is not None:
+            response += f"• Std Dev: {stats['std']:.4f}\n"
+        if stats.get("valid_pixel_count") is not None:
+            response += f"• Valid Pixels: {stats['valid_pixel_count']:,} / {stats.get('total_pixels', 0):,}\n"
+        
+        # Classification breakdown
+        if stats.get("vegetation_percentage") is not None:
+            response += f"• Vegetation: {stats['vegetation_percentage']:.1f}%\n"
+        if stats.get("water_percentage") is not None:
+            response += f"• Water: {stats['water_percentage']:.1f}%\n"
+        if stats.get("bare_percentage") is not None:
+            response += f"• Bare/Other: {stats['bare_percentage']:.1f}%\n"
+    
+    # Add comparison details if available
+    if comparison:
+        response += "\n**Comparison Results:**\n"
+        stats_comp = comparison.get("statistics_comparison", {})
+        for key, vals in stats_comp.items():
+            if vals.get("difference") is not None:
+                diff = vals["difference"]
+                pct = vals.get("percent_change")
+                response += f"• {key}: Δ={diff:+.4f}"
+                if pct is not None:
+                    response += f" ({pct:+.1f}%)"
+                response += "\n"
+        
+        # Compatibility warnings
+        compat = comparison.get("compatibility", {})
+        if compat.get("warnings"):
+            response += "\n⚠️ **Compatibility Warnings:**\n"
+            for w in compat["warnings"]:
+                response += f"• {w}\n"
+        if compat.get("issues"):
+            response += "\n❌ **Compatibility Issues:**\n"
+            for i in compat["issues"]:
+                response += f"• {i}\n"
+    
+    response += "\n[VERIFIED SCIENTIFIC RESULT] This result was computed from actual raster data."
+    
+    return response
+
+
+def generate_vlm_explanation_for_workflow(structured_request, workflow_result, user_question):
+    """Generate VLM explanation for workflow results using grounded scientific context."""
+    try:
+        vlm_engine = st.session_state.vlm_engine
+        if not vlm_engine or not vlm_engine.is_available():
+            return None
+        
+        # Build structured context from verified scientific results
+        scientific_results = workflow_result.scientific_results
+        if not scientific_results:
+            return None
+        
+        # Use the last scientific result as primary
+        result = scientific_results[-1]
+        capability = result.get("capability", "analysis")
+        
+        # Build context summary
+        context_summary = st.session_state.orchestrator.get_context_summary()
+        
+        # Add scientific result details
+        stats = result.get("statistics", {})
+        result_summary = f"=== {capability.upper()} Analysis Result ===\n"
+        if stats:
+            result_summary += f"Mean: {stats.get('mean', 'N/A'):.4f}\n" if stats.get('mean') is not None else ""
+            result_summary += f"Range: {stats.get('min', 'N/A'):.4f} – {stats.get('max', 'N/A'):.4f}\n" if stats.get('min') is not None and stats.get('max') is not None else ""
+            result_summary += f"Std Dev: {stats.get('std', 'N/A'):.4f}\n" if stats.get('std') is not None else ""
+            result_summary += f"Valid Pixels: {stats.get('valid_pixel_count', 0):,} / {stats.get('total_pixels', 0):,}\n"
+            if stats.get('vegetation_percentage') is not None:
+                result_summary += f"Vegetation: {stats['vegetation_percentage']:.1f}%\n"
+            if stats.get('water_percentage') is not None:
+                result_summary += f"Water: {stats['water_percentage']:.1f}%\n"
+            if stats.get('bare_percentage') is not None:
+                result_summary += f"Bare/Other: {stats['bare_percentage']:.1f}%\n"
+        
+        # Add comparison details if available
+        comparison = workflow_result.final_result.get("comparison")
+        if comparison:
+            result_summary += "\nComparison Results:\n"
+            stats_comp = comparison.get("statistics_comparison", {})
+            for key, vals in stats_comp.items():
+                if vals.get("difference") is not None:
+                    diff = vals["difference"]
+                    pct = vals.get("percent_change")
+                    result_summary += f"• {key}: Δ={diff:+.4f}"
+                    if pct is not None:
+                        result_summary += f" ({pct:+.1f}%)"
+                    result_summary += "\n"
+        
+        result_summary += "\n[VERIFIED SCIENTIFIC RESULT] This result was computed from actual raster data."
+        
+        # Prepare enhanced prompt for VLM
+        enhanced_prompt = (
+            f"{context_summary}\n\n"
+            f"User Question: {user_question}\n\n"
+            f"Verified Scientific Analysis Result:\n{result_summary}\n\n"
+            f"Please explain this {capability} analysis result to the user. "
+            f"Reference the actual computed statistics and their scientific meaning. "
+            f"Do not fabricate values - only reference what is provided in the analysis result. "
+            f"Include relevant scientific context and limitations."
+        )
+        
+        # Get VLM explanation
+        explanation = vlm_engine.analyze(
+            st.session_state.current_image,
+            enhanced_prompt,
+            st.session_state.chat_history[:-1]
+        )
+        
+        return explanation
+    except Exception as e:
+        # Log error but don't fail the response
+        import logging
+        logging.getLogger(__name__).error(f"VLM explanation generation failed: {e}")
+        return None
+
+
 def process_chat_response():
     """Process the assistant response to the latest user message."""
     with st.chat_message("assistant"):
@@ -470,6 +613,77 @@ def process_chat_response():
             try:
                 user_question = st.session_state.chat_history[-1]["content"]
                 
+                # ==================== Phase 6: Analysis Planner Integration ====================
+                # Try to parse as structured analytical request
+                structured_request = None
+                workflow_result = None
+                
+                if st.session_state.current_metadata:
+                    structured_request = st.session_state.orchestrator.parse_analytical_request(
+                        query=user_question,
+                        session_id=st.session_state.session_id,
+                        user_id=st.session_state.session_id
+                    )
+                    
+                    # If we have a structured request that requires workflow execution
+                    if (structured_request.request_type in (RequestType.SCIENTIFIC_ANALYSIS, 
+                                                            RequestType.IMAGE_COMPARISON,
+                                                            RequestType.HISTORICAL_RETRIEVAL,
+                                                            RequestType.VISUALIZATION_REQUEST,
+                                                            RequestType.REPORT_GENERATION) and
+                        structured_request.confidence > 0.5):
+                        
+                        # Create workflow from request
+                        workflow = st.session_state.orchestrator.create_workflow_from_request(structured_request)
+                        
+                        # Get graph memory service if available
+                        graph_memory_service = None
+                        if st.session_state.persistence_available:
+                            try:
+                                from services import get_graph_memory_service
+                                graph_memory_service = get_graph_memory_service()
+                            except Exception:
+                                pass
+                        
+                        # Prepare execution context with graph memory service
+                        exec_context = StepExecutionContext(
+                            workflow=workflow,
+                            step=None,  # Will be set per step
+                            orchestrator=st.session_state.orchestrator,
+                            session_id=st.session_state.session_id or "",
+                            user_id=st.session_state.session_id or "",
+                            session_service=st.session_state.session_service,
+                            graph_memory_service=graph_memory_service,
+                            tool_registry=get_tool_registry(),
+                            current_image_data=st.session_state.get("current_image_full", st.session_state.current_image),
+                            current_metadata=st.session_state.current_metadata,
+                            current_image_id=st.session_state.current_image_record["id"] if st.session_state.current_image_record else "",
+                            session_images=st.session_state.orchestrator.session_images
+                        )
+                        
+                        # Execute workflow
+                        executor = WorkflowExecutor(st.session_state.orchestrator)
+                        workflow_result = executor.execute_workflow(workflow, exec_context)
+                        
+                        # If workflow succeeded, format response with VLM explanation
+                        if workflow_result.success and workflow_result.final_result:
+                            response = format_workflow_response(structured_request, workflow_result)
+                            
+                            # Generate VLM explanation for the verified scientific results
+                            if workflow_result.scientific_results:
+                                vlm_explanation = generate_vlm_explanation_for_workflow(
+                                    structured_request, workflow_result, user_question
+                                )
+                                if vlm_explanation:
+                                    response += f"\n\n**AI Explanation:**\n{vlm_explanation}"
+                            
+                            st.session_state.chat_history.append({"role": "assistant", "content": response})
+                            st.session_state.orchestrator.update_context(assistant_response=response)
+                            st.session_state.processing = False
+                            st.rerun()
+                            return
+                
+                # ==================== Fallback to existing routing ====================
                 # Use the new MCP-integrated routing
                 routing = st.session_state.orchestrator.route_request(
                     query=user_question,
@@ -751,7 +965,7 @@ def render_example_prompts():
     cols = st.columns(3)
     for i, example in enumerate(examples):
         with cols[i % 3]:
-            if st.button(example, use_container_width=True, disabled=st.session_state.processing or not st.session_state.current_image):
+            if st.button(example, use_container_width=True, disabled=st.session_state.processing or st.session_state.current_image is None):
                 st.session_state.chat_history.append({"role": "user", "content": example})
                 st.session_state.orchestrator.update_context(user_message=example)
                 
@@ -787,15 +1001,15 @@ def render_example_prompts():
             can_run = all(spectral_profile.has_role(SpectralRole(r)) for r in required_roles)
             can_analyze[tool_name] = can_run
         
-        # Show available analyses
-        available = [(name, info) for name, info in can_analyze.items() if info]
+        # Show available analyses - use tool metadata from available_tools
+        available = [(tool_info["name"], tool_info) for tool_info in available_tools if can_analyze.get(tool_info["name"], False)]
         if available:
             st.markdown("**Scientific Analysis:**")
             cols = st.columns(min(len(available), 4))
             for i, (tool_name, tool_info) in enumerate(available):
                 with cols[i % 4]:
                     if st.button(f"Calculate {tool_info['index_name']}", use_container_width=True, 
-                                disabled=st.session_state.processing or not st.session_state.current_image,
+                                disabled=st.session_state.processing or st.session_state.current_image is None,
                                 help=tool_info["description"]):
                         st.session_state.chat_history.append({"role": "user", "content": f"Calculate {tool_info['index_name']}"})
                         st.session_state.orchestrator.update_context(user_message=f"Calculate {tool_info['index_name']}")
